@@ -65,16 +65,15 @@ it("recovers seq100 from a correlated lower hydrated lifetime and retires old fr
     playback: { ...old.playback, mediaItemId: null },
   };
   const db = {
-    from: () => ({
-      select: () => ({
-        eq: () => ({
-          abortSignal: async () => ({
-            data: [{ state: durable }],
-            status: 200,
-            count: 1,
-          }),
-        }),
-      }),
+    rpc: (name: string) => ({
+      abortSignal: async () =>
+        name === "claim_room"
+          ? { data: "1", status: 200 }
+          : {
+              data: [{ epoch: "0", vacant: false, state: durable }],
+              status: 200,
+              count: 1,
+            },
     }),
   } as unknown as SupabaseClient;
   const restored = (await loadRoomFromDB(old.id, db))!;

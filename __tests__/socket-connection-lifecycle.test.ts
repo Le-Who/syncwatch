@@ -89,6 +89,7 @@ function connectSocket(participantId: string) {
     rooms,
     join: (roomId: string) =>
       handlers.get("join_room")!({ roomId, nickname: participantId }),
+    health: (health: string) => handlers.get("participant_health")!({ health }),
     disconnect: () => {
       socket.connected = false;
       rooms.clear();
@@ -112,6 +113,48 @@ describe("socket joins interrupted by disconnect", () => {
   afterEach(() => {
     vi.clearAllTimers();
     vi.useRealTimers();
+  });
+
+  it("publishes the committed public roster for every presence change", async () => {
+    const room = createEmptyRoom("ordered-room", "Room");
+    repository = new InMemoryRoomRepository([room]);
+    const first = connectSocket("host");
+    const second = connectSocket("friend");
+    const verify = async (type: string) => {
+      const stored = (await repository.get(room.id))!;
+      const { id, version, generation, sequence, leaderId, participants } =
+        stored;
+      const presence = {
+        id,
+        version,
+        generation,
+        sequence,
+        leaderId,
+        participants: Object.fromEntries(
+          Object.entries(participants).map(([id, member]) => {
+            const clean = { ...member };
+            delete clean.connectionIds;
+            delete clean.sessionToken;
+            return [id, clean];
+          }),
+        ),
+      };
+      expect(events.at(-1)?.event).toMatchObject({ type, presence });
+      expect((events.at(-1)?.event as any).presence).toEqual(presence);
+    };
+    await first.join(room.id);
+    await verify("participant_joined");
+    await second.join(room.id);
+    await second.health("buffering");
+    await verify("participant_health");
+    second.disconnect();
+    await vi.advanceTimersByTimeAsync(0);
+    await verify("participant_disconnected");
+    await connectSocket("friend").join(room.id);
+    await verify("participant_reconnected");
+    first.disconnect();
+    await vi.advanceTimersByTimeAsync(PARTICIPANT_GRACE_MS + 1);
+    await verify("participant_left");
   });
 
   it("does not register a departed socket when room hydration finishes later", async () => {

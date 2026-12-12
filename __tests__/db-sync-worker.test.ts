@@ -21,16 +21,20 @@ class RedisTransport {
     script: string,
     keys: number,
     key: string,
-    member: string,
-    score: string | number,
-    retry?: number | string,
+    ...args: (string | number)[]
   ) {
+    const [member, score, retry] = args.slice(keys - 1) as [
+      string,
+      string | number,
+      (number | string)?,
+    ];
     if (key.startsWith("db_sync_lock:")) {
       return this.locks.get(key) === member
         ? Number(this.locks.delete(key))
         : 0;
     }
-    if (keys !== 1 || key !== "pending_db_syncs")
+    if (keys === 3 && this.locks.get(String(args[1])) !== args[5]) return 0;
+    if ((keys !== 1 && keys !== 3) || key !== "pending_db_syncs")
       throw new Error("Unexpected Lua keys");
     if (retry === undefined) {
       const previous = this.pending.get(member);
@@ -119,7 +123,7 @@ beforeEach(async () => {
       args: { p_state: { name: string; version: number } },
     ) => ({
       abortSignal: async () => {
-        if (name !== "sync_room_state") throw new Error("Unexpected RPC");
+        if (name !== "commit_room_snapshot") throw new Error("Unexpected RPC");
         if (failRpc === "thrown")
           throw { code: rpcCode, message: "RPC unavailable" };
         if (failRpc === "returned")
@@ -128,7 +132,7 @@ beforeEach(async () => {
             error: { code: rpcCode, message: "RPC unavailable" },
           };
         snapshots.push(structuredClone(args.p_state));
-        return { data: null, error: null };
+        return { data: "applied", status: 200, error: null };
       },
     }),
   } as unknown as SupabaseClient;
@@ -151,6 +155,130 @@ async function enqueue(id = "room-one", name = "First snapshot") {
 }
 
 describe("database sync queue failure recovery", () => {
+  it("waits for the database, serializes competing CAS and keeps rejected playback out of memory", async () => {
+    redisGlobal.redisClient = null;
+    const room = roomWithParticipants(1);
+    const blocker = Promise.withResolvers<void>();
+    const writer = vi.fn(async (value: typeof room) => {
+      await blocker.promise;
+      return (await sync.forcePersistRoom(value, client)) === "applied";
+    });
+    actor.configureLocalRoomWriter(writer);
+    let acknowledged = false;
+    const first = actor
+      .setRedisRoomCAS(room.id, room, 0, true)
+      .then((ok) => (acknowledged = ok));
+    const other = actor.setRedisRoomCAS(
+      room.id,
+      { ...room, name: "loser" },
+      0,
+      true,
+    );
+    await Promise.resolve();
+    expect(acknowledged).toBe(false);
+    expect(writer).toHaveBeenCalledOnce();
+    blocker.resolve();
+    expect(await Promise.all([first, other])).toEqual([true, false]);
+    const { durableRoomRepository } = await import("../lib/room-repository");
+    const seek = () =>
+      durableRoomRepository.mutatePlayback(
+        room.id,
+        {
+          type: "seek",
+          payload: {
+            position: 4,
+            roomGeneration: "legacy",
+            mediaRun: 0,
+            nonce: "seek",
+          },
+        },
+        { id: "p0" },
+      );
+    failRpc = "returned";
+    await expect(seek()).rejects.toMatchObject({ code: "08006" });
+    expect((await actor.getRedisRoom(room.id)).version).toBe(room.version);
+    failRpc = null;
+    await expect(seek()).resolves.toMatchObject({ status: "applied" });
+    expect(snapshots).toMatchObject([
+      { version: room.version },
+      { version: room.version + 1, playback: { basePosition: 4 } },
+    ]);
+    writer.mockResolvedValueOnce(false);
+    const current = await actor.getRedisRoom(room.id);
+    await expect(
+      actor.setRedisRoomCAS(
+        room.id,
+        { ...current, version: current.version + 1 },
+        current.version,
+        true,
+      ),
+    ).rejects.toThrow(/authority/);
+    expect(await actor.getRedisRoom(room.id)).toBeNull();
+  });
+
+  it("retains a mark when the database proxy returns no write receipt", async () => {
+    await enqueue();
+    const database = createClient("http://127.0.0.1", "fixture", {
+      auth: { persistSession: false },
+      global: { fetch: async () => new Response(null, { status: 204 }) },
+    });
+    await sync.flushDbSyncQueue(database);
+    expect(redis.pending.has("room-one")).toBe(true);
+    await sync.flushDbSyncQueue(client);
+    expect(snapshots).toHaveLength(1);
+  });
+  it("keeps an unsaved local room alive after 500 other rooms evict it", async () => {
+    redisGlobal.redisClient = null;
+    const room = roomWithParticipants(1);
+    expect(await actor.setRedisRoomCAS(room.id, room, 0, true)).toBe(true);
+    for (let i = 0; i < 500; i++)
+      await actor.setRedisRoom("other-" + i, { ...room, id: "other-" + i });
+    expect((await actor.getRedisRoom(room.id))?.version).toBe(room.version);
+    await sync.flushDbSyncQueue(client);
+    expect(snapshots).toMatchObject([{ name: room.name }]);
+  });
+
+  it("drains in-flight writes before the final snapshot and disallows a late commit", async () => {
+    redisGlobal.redisClient = null;
+    const { guardMutation, stopRoomMutations } =
+      await import("../lib/room-shutdown");
+    const room = await enqueue();
+    const release = Promise.withResolvers<void>();
+    const edit = guardMutation(async () => {
+      await release.promise;
+      await actor.setRedisRoom(room.id, { ...room, name: "Last" });
+      sync.markRoomForSync(room.id);
+    });
+    const pending = edit();
+    const stopping = stopRoomMutations().then(() =>
+      sync.flushDbSyncQueue(client),
+    );
+    await expect(edit()).rejects.toThrow(/shutting down/);
+    expect(snapshots).toEqual([]);
+    release.resolve();
+    await Promise.all([pending, stopping]);
+    expect(snapshots).toMatchObject([{ name: "Last" }]);
+    await expect(
+      actor.setRedisRoomCAS(
+        room.id,
+        { ...room, version: room.version + 1 },
+        room.version,
+        true,
+      ),
+    ).rejects.toThrow(/shutting down/);
+  });
+
+  it("does not let 50 contested locks block another healthy room", async () => {
+    for (let i = 0; i < 50; i++) {
+      await enqueue("busy-" + i);
+      redis.locks.set("db_sync_lock:busy-" + i, "other");
+    }
+    sync.startDbSyncWorker(client);
+    await vi.advanceTimersByTimeAsync(1);
+    await enqueue("healthy", "Next room");
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(snapshots).toMatchObject([{ name: "Next room" }]);
+  });
   it("aborts a stalled write before its lease expires so other rooms and retries proceed", async () => {
     await enqueue();
     const attempts: string[] = [];
@@ -160,7 +288,7 @@ describe("database sync queue failure recovery", () => {
       global: {
         fetch: async (_, init) => {
           attempts.push(JSON.parse(String(init?.body)).p_state.name);
-          if (attempts.length > 1) return new Response(null, { status: 204 });
+          if (attempts.length > 1) return Response.json("applied");
           return new Promise<Response>((_, reject) => {
             init?.signal?.addEventListener("abort", () => {
               aborted = true;
@@ -479,18 +607,19 @@ describe("database sync queue failure recovery", () => {
   });
 
   it.each(["returned", "thrown"] as const)(
-    "drops a nonretryable invalid-UUID %s RPC task and releases its lock",
+    "retains an invalid-UUID %s RPC task until corrected and releases its lock",
     async (failure) => {
       await enqueue();
       failRpc = failure;
       rpcCode = "22P02";
       sync.startDbSyncWorker(client);
       await vi.advanceTimersByTimeAsync(10_000);
-      expect(redis.pending.size).toBe(0);
+      expect(redis.pending.size).toBe(1);
       expect(redis.locks.size).toBe(0);
       failRpc = null;
       await vi.advanceTimersByTimeAsync(80_000);
-      expect(snapshots).toEqual([]);
+      expect(snapshots).toMatchObject([{ name: "First snapshot" }]);
+      expect(redis.pending.size).toBe(0);
     },
   );
 

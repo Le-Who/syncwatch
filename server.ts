@@ -2,13 +2,18 @@ import { createServer } from "http";
 import next from "next";
 import { Server as SocketIOServer } from "socket.io";
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
+import { stopRoomMutations } from "./lib/room-shutdown";
 import { registerRoomHandlers } from "./lib/room-handler";
-import { startDbSyncWorker, flushDbSyncQueue } from "./lib/db-sync";
+import {
+  forcePersistRoom,
+  startDbSyncWorker,
+  flushDbSyncQueue,
+} from "./lib/db-sync";
 import { setupSocketAuth } from "./lib/socket/setup";
 import { setupPubSubListeners } from "./lib/socket/pubsub";
 import { RoomEventBus } from "./lib/room-event-bus";
 import { emitRoomEventToSocketIo } from "./lib/room-events";
-import { pubClient } from "./lib/redis-actor";
+import { configureLocalRoomWriter, pubClient } from "./lib/redis-actor";
 import {
   applyAuthoritativeClientIp,
   isSocketRequestAllowed,
@@ -48,7 +53,13 @@ if (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) {
   console.warn("=======================================================\n");
 }
 
-const workerInterval = startDbSyncWorker(supabase);
+const databaseOnly = supabase && !pubClient();
+if (databaseOnly) {
+  configureLocalRoomWriter(
+    async (room) => (await forcePersistRoom(room, supabase)) === "applied",
+  );
+}
+const workerInterval = databaseOnly ? null : startDbSyncWorker(supabase);
 
 let isShuttingDown = false;
 async function gracefulShutdown() {
@@ -57,9 +68,10 @@ async function gracefulShutdown() {
   console.log("Shutting down... flushing write-behind queue...");
 
   if (workerInterval) clearInterval(workerInterval);
+  await stopRoomMutations();
   await flushDbSyncQueue(supabase);
 
-  console.log("Queue flushed. Exiting process.");
+  console.log("Final flush attempted. Exiting process.");
   process.exit(0);
 }
 
@@ -97,8 +109,7 @@ app.prepare().then(async () => {
     allowRequest: (request, callback) => {
       callback(
         null,
-        !allowedOrigin ||
-          isSocketRequestAllowed(request, allowedOrigin),
+        !allowedOrigin || isSocketRequestAllowed(request, allowedOrigin),
       );
     },
     pingTimeout: 60000,

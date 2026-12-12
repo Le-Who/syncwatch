@@ -14,11 +14,7 @@ afterEach(() => {
 
 function database(read: () => Promise<unknown>) {
   return {
-    from: () => ({
-      select: () => ({
-        eq: () => ({ abortSignal: read }),
-      }),
-    }),
+    rpc: () => ({ abortSignal: read }),
   } as unknown as SupabaseClient;
 }
 
@@ -36,6 +32,40 @@ function databaseResponse(status: number, body: string | null, range?: string) {
 }
 
 describe("durable room absence versus read failures", () => {
+  it.each([
+    { state: { name: "saved", playlist: [] } },
+    { vacant: true, state: null },
+    { epoch: "0", vacant: true, state: { name: "saved", playlist: [] } },
+    { epoch: "0", vacant: true, state: null },
+    { epoch: "-1", vacant: false, state: { name: "saved", playlist: [] } },
+  ])("rejects inconsistent snapshot metadata %j", async (row) => {
+    const db = databaseResponse(200, JSON.stringify([row]), "0-0/1");
+    await expect(loadRoomFromDB("saved", db)).rejects.toThrow();
+  });
+
+  it("requires a live lease and the exact next epoch before installing a room", async () => {
+    const read = {
+      data: [{ epoch: "5", vacant: true, state: null }],
+      count: 1,
+      status: 200,
+    };
+    const rpc = vi.fn().mockResolvedValueOnce(read);
+    await expect(
+      loadRoomFromDB("saved", database(rpc), async () => false),
+    ).rejects.toThrow(/lease expired/);
+    expect(rpc).toHaveBeenCalledOnce();
+    for (const claim of [
+      { data: "7", status: 200 },
+      { data: "6", status: 204 },
+      { data: 6, status: 200 },
+    ]) {
+      rpc.mockResolvedValueOnce(read).mockResolvedValueOnce(claim);
+      await expect(
+        loadRoomFromDB("saved", database(rpc), async () => true),
+      ).rejects.toThrow(/authority/);
+    }
+  });
+
   it("returns null for a confirmed absent row", async () => {
     const db = databaseResponse(200, "[]", "*/0");
     await expect(loadRoomFromDB("absent", db)).resolves.toBeNull();
@@ -78,7 +108,11 @@ describe("durable room absence versus read failures", () => {
   it.each([null, [], "invalid", 17, {}].map((state) => ({ state })))(
     "rejects an existing row with unusable state $state",
     async ({ state }) => {
-      const db = databaseResponse(200, JSON.stringify([{ state }]), "0-0/1");
+      const db = databaseResponse(
+        200,
+        JSON.stringify([{ epoch: "0", vacant: false, state }]),
+        "0-0/1",
+      );
       await expect(loadRoomFromDB("saved", db)).rejects.toThrow();
     },
   );

@@ -155,7 +155,13 @@ describe("session upgrade command lifecycle", () => {
 
   it("schedules the committed identity and role transfer for durable persistence", async () => {
     await handlers.command(await commandFor());
-    expect(persistRoomState).toHaveBeenCalledExactlyOnceWith(stored, supabase);
+    expect(setRedisRoomCAS).toHaveBeenCalledWith(
+      roomId,
+      stored,
+      stored.version - 1,
+      true,
+    );
+    expect(persistRoomState).not.toHaveBeenCalled();
     expect(stored.participants.account.role).toBe("owner");
     expect(stored.leaderId).toBe("account");
     expect(context.currentParticipantId).toBe("account");

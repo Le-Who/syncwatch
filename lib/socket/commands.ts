@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Server, Socket } from "socket.io";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { allowsLegacySocketToken, verifyUpgradeToken } from "../session-auth";
-import { isSystemDegraded, persistRoomState } from "../db-sync";
+import { isSystemDegraded } from "../db-sync";
 import { checkRedisRateLimit } from "../redis-rate-limit";
 import { getJwtSecret } from "../jwt-config";
 import {
@@ -165,14 +165,15 @@ async function handleSessionUpgrade(
       MAX_CONNECTION_IDS
     )
       return rejected(envelope.nonce, "RATE_LIMITED");
-    if (!(await setRedisRoomCAS(roomId, next, room.version))) {
+    if (
+      !(await setRedisRoomCAS(roomId, next, room.version, Boolean(supabase)))
+    ) {
       await new Promise((resolve) =>
         setTimeout(resolve, 10 + Math.random() * 20),
       );
       continue;
     }
 
-    persistRoomState(next, supabase);
     if (!isCurrent()) {
       if (
         !isConnected() ||

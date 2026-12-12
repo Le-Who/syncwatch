@@ -2,7 +2,11 @@ import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { roomSocketService } from "./socket";
 import { toast } from "sonner";
-import type { CanonicalPlayback, RoomEvent } from "./room-events";
+import type {
+  CanonicalPlayback,
+  PresenceEvent,
+  RoomEvent,
+} from "./room-events";
 import type { PlaybackHealth, RoomState } from "./types";
 import type { CommandAcknowledgement } from "./room-command-contract";
 import { reduceCanonicalRoomEvent } from "./room-event-reducer";
@@ -32,7 +36,14 @@ export const useSettingsStore = create<LocalSettingsState>()(
   ),
 );
 
-let roomStateRefreshInFlight = false;
+let refresh:
+  | {
+      requested: number;
+      latest: number;
+      recheck: boolean;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  | undefined;
 let connectionAttempt = 0;
 
 interface AppState {
@@ -48,6 +59,7 @@ interface AppState {
   commandSequence: number;
   canonicalDeliveryVersion: number;
   fullRoomSequence?: number;
+  presenceVersion?: number;
   pendingPlayback?: CanonicalPlayback;
   clockSyncReady: boolean;
   occRollbackTick: number;
@@ -90,7 +102,7 @@ function handleDisconnected() {
     connectionEpoch: state.connectionEpoch + 1,
     connectionDeliveryFloor: state.canonicalDeliveryVersion,
   });
-  roomStateRefreshInFlight = false;
+  clearRoomRefresh();
 }
 
 function handleClockSync({ offset }: { offset: number }) {
@@ -102,6 +114,32 @@ function handleSessionUpgraded({ participantId }: { participantId: string }) {
   if (typeof window !== "undefined") {
     localStorage.setItem("participantId", participantId);
   }
+}
+
+function clearRoomRefresh() {
+  if (refresh) clearTimeout(refresh.timer);
+  refresh = undefined;
+}
+
+function requestRoomRefresh(roomId: string, sequence = 0) {
+  if (!useStore.getState().isConnected) return;
+  if (refresh) {
+    if (!sequence) refresh.recheck = true;
+    refresh.latest = Math.max(refresh.latest, sequence);
+    return;
+  }
+  refresh = {
+    requested: sequence,
+    latest: sequence,
+    recheck: false,
+    timer: setTimeout(() => {
+      const target = refresh?.latest;
+      clearRoomRefresh();
+      if (useStore.getState().room?.id === roomId)
+        requestRoomRefresh(roomId, target);
+    }, 15_000),
+  };
+  roomSocketService.requestRoomState(roomId);
 }
 
 function handleCommandAcknowledgement(acknowledgement: CommandAcknowledgement) {
@@ -152,14 +190,101 @@ function handleCommandAcknowledgement(acknowledgement: CommandAcknowledgement) {
   if (
     acknowledgement.status === "rejected" &&
     acknowledgement.code !== "RATE_LIMITED" &&
-    state.isConnected &&
     state.room &&
-    state.participantId &&
-    !roomStateRefreshInFlight
+    state.participantId
   ) {
-    roomStateRefreshInFlight = true;
-    roomSocketService.requestRoomState(state.room.id);
+    requestRoomRefresh(state.room.id);
   }
+}
+
+function legacyRoster(
+  room: RoomState,
+  event: PresenceEvent,
+  self: string | null,
+) {
+  const participants = { ...room.participants };
+  let leaderId = room.leaderId;
+  switch (event.type) {
+    case "participant_joined":
+    case "participant_reconnected":
+      participants[event.participant.id] = event.participant;
+      break;
+    case "participant_left":
+      delete participants[event.participantId];
+      if (leaderId === event.participantId) leaderId = null;
+      if (event.ownerId) {
+        for (const [id, member] of Object.entries(participants)) {
+          if (id === event.ownerId)
+            participants[id] = { ...member, role: "owner" };
+          else if (member.role === "owner")
+            participants[id] = { ...member, role: "viewer" };
+        }
+      }
+      break;
+    case "participant_disconnected":
+    case "participant_health": {
+      const member = participants[event.participantId];
+      if (
+        !member ||
+        (event.type === "participant_disconnected" &&
+          event.participantId === self)
+      )
+        return;
+      participants[event.participantId] =
+        event.type === "participant_health"
+          ? { ...member, playbackHealth: event.health }
+          : { ...member, connection: "reconnecting", disconnected: true };
+      break;
+    }
+    default:
+      return assertNever(event);
+  }
+  return { participants, leaderId };
+}
+
+function applyPresence(state: AppState, event: PresenceEvent) {
+  const { room, participantId } = state;
+  if (!room) return;
+  const { presence } = event;
+  if (presence && presence.id !== room.id) return;
+  const generation = room.generation ?? "legacy";
+  const legacy = generation === "legacy" && state.presenceVersion === undefined;
+  if (presence ? presence.generation !== generation : !legacy) {
+    requestRoomRefresh(room.id);
+    return;
+  }
+  if (presence && presence.version <= (state.presenceVersion ?? room.version))
+    return;
+  const roster = presence ?? legacyRoster(room, event, participantId);
+  if (!roster) return;
+  const { participants, leaderId } = roster;
+  if (
+    event.type === "participant_joined" &&
+    event.participant.id !== participantId
+  ) {
+    toast(`${event.participant.nickname || "Someone"} joined`, {
+      icon: "👋",
+      duration: 3000,
+    });
+  }
+  if (
+    event.type === "participant_left" &&
+    event.participantId !== participantId
+  ) {
+    const departed = room.participants[event.participantId];
+    if (departed && !Object.hasOwn(participants, event.participantId)) {
+      toast(`${departed.nickname || "Someone"} left`, {
+        icon: "🚪",
+        duration: 3000,
+      });
+    }
+  }
+  useStore.setState({
+    room: { ...room, participants, leaderId },
+    presenceVersion: presence?.version,
+  });
+  if (presence && presence.sequence > room.sequence)
+    requestRoomRefresh(room.id, presence.sequence);
 }
 
 function handleRoomEvent(event: RoomEvent) {
@@ -167,9 +292,7 @@ function handleRoomEvent(event: RoomEvent) {
 
   switch (event.type) {
     case "room_state": {
-      if (state.room?.id === event.room.id) {
-        roomStateRefreshInFlight = false;
-      }
+      const pending = state.room?.id === event.room.id ? refresh : undefined;
       let newOffset = state.serverClockOffset;
       if (!state.clockSyncReady) {
         newOffset = event.serverTime - Date.now();
@@ -183,13 +306,32 @@ function handleRoomEvent(event: RoomEvent) {
         },
         event,
       );
+      const previous = state.room;
+      const sameGeneration =
+        previous &&
+        previous.id === reduced.room.id &&
+        (previous.generation ?? "legacy") ===
+          (reduced.room.generation ?? "legacy");
+      const presenceVersion =
+        sameGeneration && state.presenceVersion !== undefined
+          ? Math.max(state.presenceVersion, reduced.room.version)
+          : undefined;
+      const keepPresence =
+        previous &&
+        presenceVersion !== undefined &&
+        presenceVersion > reduced.room.version;
       useStore.setState({
-        room: reduced.room,
+        room: keepPresence
+          ? {
+              ...reduced.room,
+              participants: previous.participants,
+              leaderId: previous.leaderId,
+            }
+          : reduced.room,
+        presenceVersion,
         serverClockOffset: newOffset,
         commandSequence:
-          state.room &&
-          (state.room.generation ?? "legacy") !==
-            (reduced.room.generation ?? "legacy")
+          previous && !sameGeneration
             ? reduced.room.sequence
             : Math.max(state.commandSequence, reduced.room.sequence),
         clockSyncReady: true,
@@ -197,6 +339,23 @@ function handleRoomEvent(event: RoomEvent) {
         fullRoomSequence: reduced.fullSequence,
         pendingPlayback: reduced.pendingPlayback,
       });
+      if (pending) {
+        const behind =
+          pending.latest > (reduced.fullSequence ?? reduced.room.sequence);
+        const recheck =
+          pending.recheck || (behind && pending.latest > pending.requested);
+        if (
+          !sameGeneration ||
+          (!behind &&
+            !pending.recheck &&
+            (pending.latest || event.authoritativeRecovery))
+        ) {
+          clearRoomRefresh();
+        } else if (event.authoritativeRecovery && recheck) {
+          clearRoomRefresh();
+          requestRoomRefresh(reduced.room.id, pending.latest);
+        }
+      }
       return;
     }
     case "playback_updated": {
@@ -216,107 +375,14 @@ function handleRoomEvent(event: RoomEvent) {
         fullRoomSequence: reduced.fullSequence,
         pendingPlayback: reduced.pendingPlayback,
       });
-      if (reduced.pendingPlayback && !roomStateRefreshInFlight) {
-        roomStateRefreshInFlight = true;
-        roomSocketService.requestRoomState(state.room.id);
-      }
-      return;
-    }
-    case "participant_joined":
-    case "participant_reconnected": {
-      if (!state.room) return;
-      const participant = event.participant;
-      if (
-        event.type === "participant_joined" &&
-        participant.id !== state.participantId
-      ) {
-        toast(`${participant.nickname || "Someone"} joined`, {
-          icon: "👋",
-          duration: 3000,
-        });
-      }
-      useStore.setState({
-        room: {
-          ...state.room,
-          participants: {
-            ...state.room.participants,
-            [participant.id]: participant,
-          },
-        },
-      });
-      return;
-    }
-    case "participant_disconnected": {
-      const participant = state.room?.participants[event.participantId];
-      if (!state.room || !participant) return;
-      if (event.participantId === state.participantId) return;
-      useStore.setState({
-        room: {
-          ...state.room,
-          participants: {
-            ...state.room.participants,
-            [event.participantId]: {
-              ...participant,
-              connection: "reconnecting",
-              disconnected: true,
-            },
-          },
-        },
-      });
-      return;
-    }
-    case "participant_left": {
-      if (!state.room) return;
-      const leavingParticipant = state.room.participants[event.participantId];
-      if (leavingParticipant && event.participantId !== state.participantId) {
-        toast(`${leavingParticipant.nickname || "Someone"} left`, {
-          icon: "🚪",
-          duration: 3000,
-        });
-      }
-      const participants = Object.fromEntries(
-        Object.entries(state.room.participants)
-          .filter(([id]) => id !== event.participantId)
-          .map(([id, participant]) => [
-            id,
-            id === event.ownerId
-              ? { ...participant, role: "owner" as const }
-              : event.ownerId && participant.role === "owner"
-                ? { ...participant, role: "viewer" as const }
-                : participant,
-          ]),
-      );
-      useStore.setState({
-        room: {
-          ...state.room,
-          participants,
-          leaderId:
-            state.room.leaderId === event.participantId
-              ? null
-              : state.room.leaderId,
-        },
-      });
-      return;
-    }
-    case "participant_health": {
-      const participant = state.room?.participants[event.participantId];
-      if (!state.room || !participant) return;
-      useStore.setState({
-        room: {
-          ...state.room,
-          participants: {
-            ...state.room.participants,
-            [event.participantId]: {
-              ...participant,
-              playbackHealth: event.health,
-            },
-          },
-        },
-      });
+      if (reduced.pendingPlayback)
+        requestRoomRefresh(state.room.id, reduced.pendingPlayback.sequence);
+      else if (reduced.room.sequence > state.room.sequence + 1)
+        requestRoomRefresh(state.room.id, reduced.room.sequence);
       return;
     }
     default:
-      return assertNever(event);
+      return applyPresence(state, event);
   }
 }
 
@@ -527,7 +593,9 @@ export const useStore = create<AppState>((set, get) => ({
         state.isConnected &&
         state.room?.id === roomId &&
         (serverParticipantId !== state.participantId ||
-          roomSocketService.commandQueue.some((command) => command.roomId === roomId));
+          roomSocketService.commandQueue.some(
+            (command) => command.roomId === roomId,
+          ));
       set({ participantId: serverParticipantId });
       if (typeof window !== "undefined") {
         localStorage.setItem("participantId", serverParticipantId);
@@ -544,6 +612,7 @@ export const useStore = create<AppState>((set, get) => ({
   },
   disconnect: () => {
     connectionAttempt += 1;
+    clearRoomRefresh();
     roomSocketService.disconnect();
     set({
       isConnected: false,
@@ -551,11 +620,13 @@ export const useStore = create<AppState>((set, get) => ({
       room: null,
       joinError: null,
       fullRoomSequence: undefined,
+      presenceVersion: undefined,
       pendingPlayback: undefined,
     });
   },
   suspendConnection: () => {
     connectionAttempt += 1;
+    clearRoomRefresh();
     set({ isSleeping: true });
     roomSocketService.disconnect();
     set({ isConnected: false });

@@ -1,12 +1,14 @@
 import { Server, Socket } from "socket.io";
 import { SupabaseClient } from "@supabase/supabase-js";
 import { checkRedisRateLimit, getRedisClient } from "../redis-rate-limit";
-import { getRedisRoom, setRedisRoomCAS } from "../redis-actor";
-import { persistRoomState, loadRoomFromDB, isSystemDegraded } from "../db-sync";
+import { acquireHydrationLease } from "../room-hydration";
+import { expireRedisRoom, getRedisRoom, setRedisRoomCAS } from "../redis-actor";
+import { loadRoomFromDB, isSystemDegraded } from "../db-sync";
 import { createEmptyRoom, sanitizeRoom } from "../room-handler";
 import { MAX_CONNECTION_IDS, type Participant, type RoomState } from "../types";
 import { SocketContext } from "./context";
 import { RoomEventBus } from "../room-event-bus";
+import { roomPresence } from "../room-events";
 import {
   joinParticipant,
   markParticipantDisconnected,
@@ -81,8 +83,14 @@ export function handleConnectionEvents(
         );
         if (nextRoom === room) return;
 
-        if (await setRedisRoomCAS(roomId, nextRoom, room.version)) {
-          persistRoomState(nextRoom, supabase);
+        if (
+          await setRedisRoomCAS(
+            roomId,
+            nextRoom,
+            room.version,
+            Boolean(supabase),
+          )
+        ) {
           const ownerId =
             Object.values(nextRoom.participants).find(
               (participant) => participant.role === "owner",
@@ -92,6 +100,7 @@ export function handleConnectionEvents(
               type: "participant_left",
               participantId,
               ownerId,
+              presence: roomPresence(nextRoom),
             })
             .catch((error) =>
               console.error("Failed publishing departure", error),
@@ -169,7 +178,9 @@ export function handleConnectionEvents(
         }
         return;
       }
-      if (await setRedisRoomCAS(roomId, nextRoom, room.version)) {
+      if (
+        await setRedisRoomCAS(roomId, nextRoom, room.version, Boolean(supabase))
+      ) {
         if (nextRoom.participants[participantId]?.connection === "connected") {
           return;
         }
@@ -178,6 +189,7 @@ export function handleConnectionEvents(
           .publish(roomId, {
             type: "participant_disconnected",
             participantId,
+            presence: roomPresence(nextRoom),
           })
           .catch((error) =>
             console.error("Failed publishing disconnect", error),
@@ -235,7 +247,14 @@ export function handleConnectionEvents(
           lastSeen: Date.now(),
         };
         next.version = room.version + 1;
-        if (!(await setRedisRoomCAS(roomId, next, room.version))) {
+        if (
+          !(await setRedisRoomCAS(
+            roomId,
+            next,
+            room.version,
+            Boolean(supabase),
+          ))
+        ) {
           await new Promise((resolve) => setTimeout(resolve, 10 + attempt * 5));
           continue;
         }
@@ -244,6 +263,7 @@ export function handleConnectionEvents(
             type: "participant_health",
             participantId,
             health,
+            presence: roomPresence(next),
           })
           .catch((error) =>
             console.error("Failed publishing participant health", error),
@@ -264,9 +284,7 @@ export function handleConnectionEvents(
     if (context.currentRoomId) {
       const redisClient = getRedisClient();
       if (redisClient) {
-        redisClient
-          .expire(`room_state:${context.currentRoomId}`, 86400)
-          .catch(() => {});
+        expireRedisRoom(context.currentRoomId, 86400).catch(() => {});
       }
     }
   });
@@ -306,84 +324,94 @@ export function handleConnectionEvents(
     while (occRetries > 0) {
       if (disconnected) return;
       let room: RoomState | null = await getRedisRoom(roomId);
-      const roomWasCached = Boolean(room);
+      const lease =
+        !room && supabase ? await acquireHydrationLease(roomId) : undefined;
+      try {
+        if (lease && (await getRedisRoom(roomId))) continue;
+        const roomWasCached = Boolean(room);
 
-      if (!room) {
-        room = await loadRoomFromDB(roomId, supabase);
         if (!room) {
-          room = createEmptyRoom(roomId, `Room ${roomId}`);
-        }
-      }
-      if (disconnected) return;
-
-      const pId = socket.data.participantId;
-      const existingParticipant = room.participants[pId];
-      const now = Date.now();
-      const requestedParticipant: Participant = {
-        id: pId,
-        nickname:
-          nickname ||
-          existingParticipant?.nickname ||
-          `Guest ${Math.floor(Math.random() * 1000)}`,
-        role: existingParticipant?.role ?? "viewer",
-        joinedAt: existingParticipant?.joinedAt ?? now,
-        lastSeen: now,
-        connection: "connected",
-        playbackHealth: "idle",
-        readyMediaId: null,
-      };
-      const nextRoom = joinParticipant(
-        room,
-        requestedParticipant,
-        now,
-        socket.id,
-      );
-      if (
-        (nextRoom.participants[pId].connectionIds?.length ?? 0) >
-        MAX_CONNECTION_IDS
-      ) {
-        socket.emit("error", {
-          message:
-            "Too many connections for this participant. Close another tab and retry.",
-        });
-        return;
-      }
-      const success = await setRedisRoomCAS(
-        roomId,
-        nextRoom,
-        roomWasCached ? room.version : 0,
-      );
-      if (success) {
-        finalRoomState = nextRoom;
-        if (!roomWasCached) {
-          for (const p of Object.values(nextRoom.participants)) {
-            if (p.connection !== "connected")
-              scheduleGraceCleanup(roomId, p.id);
+          room = await loadRoomFromDB(roomId, supabase, lease?.current);
+          if (!room) {
+            room = createEmptyRoom(roomId, `Room ${roomId}`);
           }
         }
-        persistRoomState(nextRoom, supabase);
-        const ownerIdsBefore = Object.values(room.participants)
-          .filter((participant) => participant.role === "owner")
-          .map((participant) => participant.id)
-          .sort();
-        const ownerIdsAfter = Object.values(nextRoom.participants)
-          .filter((participant) => participant.role === "owner")
-          .map((participant) => participant.id)
-          .sort();
-        ownerRolesChanged =
-          Object.keys(room.participants).length > 0 &&
-          ownerIdsBefore.join("\0") !== ownerIdsAfter.join("\0");
-        expiredParticipant =
-          Boolean(existingParticipant) &&
-          existingParticipant.connection !== "connected" &&
-          now - existingParticipant.lastSeen >= PARTICIPANT_GRACE_MS;
-        reconnected =
-          Boolean(existingParticipant) &&
-          existingParticipant.connection !== "connected" &&
-          !expiredParticipant;
-        break;
-      }
+        if (disconnected) return;
 
+        const pId = socket.data.participantId;
+        const existingParticipant = room.participants[pId];
+        const now = Date.now();
+        const requestedParticipant: Participant = {
+          id: pId,
+          nickname:
+            nickname ||
+            existingParticipant?.nickname ||
+            `Guest ${Math.floor(Math.random() * 1000)}`,
+          role: existingParticipant?.role ?? "viewer",
+          joinedAt: existingParticipant?.joinedAt ?? now,
+          lastSeen: now,
+          connection: "connected",
+          playbackHealth: "idle",
+          readyMediaId: null,
+        };
+        const nextRoom = joinParticipant(
+          room,
+          requestedParticipant,
+          now,
+          socket.id,
+        );
+        if (
+          (nextRoom.participants[pId].connectionIds?.length ?? 0) >
+          MAX_CONNECTION_IDS
+        ) {
+          socket.emit("error", {
+            message:
+              "Too many connections for this participant. Close another tab and retry.",
+          });
+          return;
+        }
+        const success = await setRedisRoomCAS(
+          roomId,
+          nextRoom,
+          roomWasCached ? room.version : 0,
+          Boolean(supabase),
+          lease?.token,
+        );
+        if (success) {
+          finalRoomState = nextRoom;
+          if (!roomWasCached) {
+            for (const p of Object.values(nextRoom.participants)) {
+              if (p.connection !== "connected")
+                scheduleGraceCleanup(roomId, p.id);
+            }
+          }
+          const ownerIdsBefore = Object.values(room.participants)
+            .filter((participant) => participant.role === "owner")
+            .map((participant) => participant.id)
+            .sort();
+          const ownerIdsAfter = Object.values(nextRoom.participants)
+            .filter((participant) => participant.role === "owner")
+            .map((participant) => participant.id)
+            .sort();
+          ownerRolesChanged =
+            Object.keys(room.participants).length > 0 &&
+            ownerIdsBefore.join("\0") !== ownerIdsAfter.join("\0");
+          expiredParticipant =
+            Boolean(existingParticipant) &&
+            existingParticipant.connection !== "connected" &&
+            now - existingParticipant.lastSeen >= PARTICIPANT_GRACE_MS;
+          reconnected =
+            Boolean(existingParticipant) &&
+            existingParticipant.connection !== "connected" &&
+            !expiredParticipant;
+          break;
+        }
+      } catch (error) {
+        if (!lease || (error as { code?: string } | null)?.code !== "40001")
+          throw error;
+      } finally {
+        if (lease) await lease.release();
+      }
       await new Promise((r) => setTimeout(r, 10 + Math.random() * 20));
       occRetries--;
     }
@@ -406,6 +434,7 @@ export function handleConnectionEvents(
           type: "participant_left",
           participantId: pId,
           ownerId,
+          presence: roomPresence(finalRoomState),
         })
         .catch((error) =>
           console.error("Failed publishing expired departure", error),
@@ -454,6 +483,7 @@ export function handleConnectionEvents(
       .publish(roomId, {
         type: reconnected ? "participant_reconnected" : "participant_joined",
         participant: joinedInfo,
+        presence: roomPresence(sanitizedRoom),
       })
       .catch((error) => console.error("Failed publishing join", error));
   }

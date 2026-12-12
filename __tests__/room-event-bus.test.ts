@@ -4,6 +4,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { participant } from "./helpers/room-fixtures";
 import { RoomEventBus, type RoomEventEnvelope } from "../lib/room-event-bus";
+import { emitRoomEventToSocketIo, roomPresence } from "../lib/room-events";
 import { setupPubSubListeners } from "../lib/socket/pubsub";
 import { createEmptyRoom } from "../lib/room-handler";
 
@@ -101,7 +102,11 @@ describe("RoomEventBus", () => {
     const envelope: RoomEventEnvelope = {
       sourceNodeId: "node-a",
       roomId: "room-a",
-      event: { type: "participant_disconnected", participantId: "p3" },
+      event: {
+        type: "participant_disconnected",
+        participantId: "p3",
+        presence: roomPresence(createEmptyRoom("room-a", "Room A")),
+      },
     };
     onMessage?.(
       "room_events:*",
@@ -111,6 +116,36 @@ describe("RoomEventBus", () => {
 
     expect(subscriber.psubscribe).toHaveBeenCalledWith("room_events:*");
     expect(localEmit).toHaveBeenCalledWith("room-a", envelope.event);
+    onMessage?.("room_events:*", "room_events:other", JSON.stringify(envelope));
+    expect(localEmit).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the original Socket.IO argument for both generations of presence publishers", () => {
+    const emit = vi.fn();
+    const io = {
+      to: () => ({ emit }),
+    } as unknown as import("socket.io").Server;
+    const room = createEmptyRoom("room-a", "Room A");
+    const member = participant("p4");
+    room.participants.p4 = member;
+    const presence = roomPresence(room);
+    const joined = { type: "participant_joined", participant: member } as const;
+    const left = {
+      type: "participant_left",
+      participantId: "p3",
+      ownerId: "p4",
+    } as const;
+    for (const event of [joined, left]) {
+      emitRoomEventToSocketIo(io, room.id, event);
+      emitRoomEventToSocketIo(io, room.id, { ...event, presence });
+    }
+    const departure = { participantId: "p3", ownerId: "p4" };
+    expect(emit.mock.calls).toEqual([
+      ["participant_joined", member],
+      ["participant_joined", member, presence],
+      ["participant_left", departure],
+      ["participant_left", departure, presence],
+    ]);
   });
 
   it("attaches the message listener before subscribing and waits for Redis readiness", async () => {

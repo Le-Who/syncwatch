@@ -2,14 +2,16 @@
 import { readFile, readdir } from "node:fs/promises";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
+import { v5 } from "uuid";
 import { uuid_ossp } from "@electric-sql/pglite/contrib/uuid_ossp";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
+  forcePersistRoom,
   persistRoomState,
   flushDbSyncQueue,
   loadRoomFromDB,
 } from "../lib/db-sync";
-import { setRedisRoom } from "../lib/redis-actor";
+import { getRedisRoom, setRedisRoom } from "../lib/redis-actor";
 import { roomWithParticipants } from "./helpers/room-fixtures";
 import {
   joinParticipant,
@@ -22,37 +24,50 @@ const roomId = "10000000-0000-4000-8000-000000000002";
 const a = "20000000-0000-4000-8000-000000000001";
 const b = "20000000-0000-4000-8000-000000000002";
 const owner = "30000000-0000-4000-8000-000000000001";
+const namespace = "1b671a64-40d5-491e-99b0-da01ff1f3341";
+const legacySlug = "watch-история";
+const legacySlugId = v5(legacySlug, namespace);
 let db: PGlite;
+let originalData: unknown;
+let migratedData: unknown;
+const legacyTables = async () =>
+  (
+    await db.query(`
+  select (select jsonb_agg(r order by id) from public.rooms r) as rooms,
+    (select jsonb_agg(i order by id) from public.playlist_items i) as items,
+    (select jsonb_agg(m order by id) from public.room_members m) as members,
+    (select jsonb_agg(p order by room_id) from public.playback_snapshots p) as playback
+`)
+  ).rows;
+
 const client = {
-  rpc: (_name: string, args: any) => ({
+  rpc: (name: string, args: any) => ({
     abortSignal: async () => {
       try {
-        await db.query(
-          "select public.sync_room_state($1::uuid,$2::uuid,$3::jsonb)",
+        if (name === "read_room_snapshot") {
+          const { rows } = await db.query(
+            "select * from public.read_room_snapshot($1,$2)",
+            [args.p_key, args.p_legacy_id],
+          );
+          return { data: rows, status: 200, count: rows.length };
+        }
+        if (name === "claim_room") {
+          const { rows } = await db.query<{ epoch: string }>(
+            "select public.claim_room($1,$2,$3,$4) as epoch",
+            [args.p_key, args.p_legacy_id, args.p_epoch, args.p_version],
+          );
+          return { data: rows[0].epoch, status: 200 };
+        }
+        if (name !== "commit_room_snapshot") throw new Error(name);
+        const { rows } = await db.query<{ result: string }>(
+          "select public.commit_room_snapshot($1::uuid,$2::uuid,$3::jsonb) as result",
           [args.p_room_id, args.p_owner_id, JSON.stringify(args.p_state)],
         );
-        return { error: null };
+        return { data: rows[0].result, status: 200, error: null };
       } catch (error) {
         return { error };
       }
     },
-  }),
-  from: () => ({
-    select: (columns: string) => ({
-      eq: (_column: string, id: string) => ({
-        abortSignal: async () => {
-          try {
-            const { rows } = await db.query(
-              `select ${columns} from public.rooms where id=$1::uuid`,
-              [id],
-            );
-            return { data: rows, status: 200, count: rows.length };
-          } catch (error) {
-            return { data: null, error };
-          }
-        },
-      }),
-    }),
   }),
 } as unknown as SupabaseClient;
 
@@ -72,6 +87,10 @@ beforeAll(async () => {
     [legacyId, owner],
   );
   await db.query(
+    "insert into public.rooms(id,name,owner_id) values($1,$2,$3)",
+    [legacySlugId, "Room " + legacySlug, owner],
+  );
+  await db.query(
     "insert into public.playlist_items(id,room_id,url,provider,title,duration,added_by,position,last_position,thumbnail_url) values($1,$2,'https://example.com/old.mp4','file','Legacy clip',90,'Friend',0,12,'old.jpg')",
     [a, legacyId],
   );
@@ -83,14 +102,155 @@ beforeAll(async () => {
     "insert into public.room_members(room_id,user_id,nickname,role) values($1,$2,'Friend','guest')",
     [legacyId, b],
   );
-  for (const file of files.filter((f) => f >= roleMigration))
+  for (const file of files.filter((f) => f >= roleMigration)) {
+    const authority = file === "20261212000000_room_authority.sql";
+    if (authority) originalData = await legacyTables();
     await db.exec(await readFile(`supabase/migrations/${file}`, "utf8"));
+    if (authority) migratedData = await legacyTables();
+  }
 }, 30000);
 afterAll(async () => {
   await db?.close();
 });
 
 describe("migration-backed persistence and server-only RPC", () => {
+  it("adds authorities without changing room, playlist, playback or membership rows", () => {
+    expect(originalData).toBeDefined();
+    expect(migratedData).toStrictEqual(originalData);
+  });
+
+  it("rolls back every projection and a fresh binding on a cross-room item collision", async () => {
+    const key = "another-room";
+    const original = await db.query(
+      "select * from public.playlist_items where id=$1",
+      [a],
+    );
+    const legacy = await loadRoomFromDB(legacyId, client);
+    const room = {
+      ...legacy!,
+      id: key,
+      name: "Conflict",
+      playlist: [{ ...legacy!.playlist[0], title: "Conflict" }],
+    };
+    await expect(forcePersistRoom(room, client)).rejects.toMatchObject({
+      code: "23505",
+    });
+    expect(
+      (await db.query("select * from public.playlist_items where id=$1", [a]))
+        .rows,
+    ).toEqual(original.rows);
+    expect(
+      (
+        await db.query(
+          "select * from public.room_authorities where room_key=$1",
+          [key],
+        )
+      ).rows,
+    ).toEqual([]);
+    expect(await loadRoomFromDB(key, client)).toBeNull();
+  });
+
+  it("reserves a recoverable legacy slug even if its literal UUID is opened first", async () => {
+    const fresh = await loadRoomFromDB(legacySlugId, client, async () => true);
+    expect(fresh?.name).toBe("Room " + legacySlugId);
+    const old = await loadRoomFromDB(legacySlug, client, async () => true);
+    expect(old?.name).toBe("Room " + legacySlug);
+    const { rows } = await db.query(
+      "select room_id from public.room_authorities where room_key=$1",
+      [legacySlug],
+    );
+    expect(rows).toEqual([{ room_id: legacySlugId }]);
+  });
+
+  it("rejects a stale claim and a retired or untagged writer before and after the first new save", async () => {
+    const key = "race";
+    const id = v5(key, namespace);
+    const prior = await loadRoomFromDB(key, client, async () => true);
+    const restored = await loadRoomFromDB(key, client, async () => true);
+    expect(prior!.storageEpoch).toBe("1");
+    expect(restored!.storageEpoch).toBe("2");
+    await expect(
+      db.query("select public.claim_room($1,$2,1,null)", [key, id]),
+    ).rejects.toMatchObject({ code: "40001" });
+    const retired = {
+      ...roomWithParticipants(1),
+      id: key,
+      name: "retired",
+      version: 90,
+      storageEpoch: "1",
+    };
+    expect(await forcePersistRoom(retired, client)).toBe("retired");
+    await db.query("select public.sync_room_state($1,$2,$3)", [
+      id,
+      owner,
+      JSON.stringify({ name: "legacy", version: 99 }),
+    ]);
+    expect(await loadRoomFromDB(key, client)).toBeNull();
+    expect(await forcePersistRoom({ ...restored!, version: 5 }, client)).toBe(
+      "applied",
+    );
+    expect(await forcePersistRoom(retired, client)).toBe("retired");
+    expect((await loadRoomFromDB(key, client))?.version).toBe(5);
+  });
+
+  it("makes the projection and binding internal to the RPCs", async () => {
+    for (const fn of [
+      "bind_room_key(text,uuid)",
+      "write_room_projection(uuid,uuid,jsonb)",
+      "claim_room(text,uuid,bigint,bigint)",
+      "read_room_snapshot(text,uuid)",
+      "commit_room_snapshot(uuid,uuid,jsonb)",
+    ]) {
+      for (const role of ["anon", "authenticated", "service_role"]) {
+        const { rows } = await db.query(
+          "select has_function_privilege($1, $2, 'EXECUTE') as allowed",
+          [role, "public." + fn],
+        );
+        expect(rows).toEqual([
+          { allowed: role === "service_role" && !/^(bind_|write_)/.test(fn) },
+        ]);
+      }
+    }
+  });
+  it("keeps a slug and its legacy UUID independent in both write orders", async () => {
+    for (const reverse of [false, true]) {
+      const key = reverse ? "secondName" : "friendlyName";
+      const literal = v5(key, namespace);
+      for (const id of reverse ? [literal, key] : [key, literal]) {
+        const room = { ...roomWithParticipants(1), id, name: id };
+        await setRedisRoom(id, room);
+        persistRoomState(room, client);
+        await flushDbSyncQueue(client);
+      }
+      for (const id of [key, literal])
+        expect((await loadRoomFromDB(id, client))?.name).toBe(id);
+    }
+  });
+
+  it("fences a delayed version 90 after restoring version 4 and rejects an equal-version rewrite", async () => {
+    const id = "restored-fence";
+    async function write(name: string, version: number, storageEpoch: string) {
+      const room = {
+        ...roomWithParticipants(1),
+        id,
+        name,
+        version,
+        storageEpoch,
+      };
+      await setRedisRoom(id, room);
+      persistRoomState(room, client);
+      await flushDbSyncQueue(client);
+    }
+    await write("original", 4, "0");
+    const restored = await loadRoomFromDB(id, client, async () => true);
+    expect(restored?.name).toBe("original");
+    await write("retired", 90, "0");
+    expect(await getRedisRoom(id)).toBeNull();
+    await write("current", 5, restored!.storageEpoch!);
+    await write("duplicate", 5, restored!.storageEpoch!);
+    expect((await loadRoomFromDB(id, client))?.name).toBe("current");
+  });
+
   it("renames existing guests and enforces the new role constraint", async () => {
     const { rows } = await db.query(
       "select role from public.room_members where room_id=$1",

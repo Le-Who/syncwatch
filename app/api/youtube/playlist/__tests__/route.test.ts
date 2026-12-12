@@ -1,9 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { GET } from "../route";
-import { runYoutubeWorker } from "@/lib/youtube-worker";
+import { runYoutubeWorker, YoutubeBusyError } from "@/lib/youtube-worker";
 import { checkRedisRateLimit } from "@/lib/redis-rate-limit";
 
-vi.mock("@/lib/youtube-worker");
+vi.mock("@/lib/youtube-worker", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/youtube-worker")>()),
+  runYoutubeWorker: vi.fn(),
+}));
 
 vi.mock("@/lib/redis-rate-limit", () => ({
   checkRedisRateLimit: vi.fn().mockReturnValue(true),
@@ -114,6 +117,17 @@ describe("GET /api/youtube/playlist", () => {
     expect(data.title).toBe("Unknown Playlist");
   });
 
+  it("rejects scraper overload without starting an independent fallback", async () => {
+    vi.mocked(runYoutubeWorker).mockRejectedValue(new YoutubeBusyError());
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    const response = await GET(
+      createRequest("http://localhost/api/youtube/playlist?listId=PLbusy"),
+    );
+    expect(response.status).toBe(503);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it("excludes recommendations explicitly linked to another playlist", async () => {
     vi.mocked(runYoutubeWorker).mockRejectedValue(new Error("offline"));
     const data = {
@@ -149,6 +163,103 @@ describe("GET /api/youtube/playlist", () => {
     expect((await response.json()).videos).toEqual([
       expect.objectContaining({ title: "Mine" }),
     ]);
+  });
+
+  it("returns only the playlist when recommendations lack playlist IDs", async () => {
+    vi.mocked(runYoutubeWorker).mockRejectedValue(new Error("offline"));
+    const data = {
+      contents: [
+        {
+          richShelfRenderer: {
+            contents: [{ lockupViewModel: { contentId: "ad" } }],
+          },
+        },
+        {
+          playlistVideoListRenderer: {
+            contents: [
+              { playlistVideoRenderer: { videoId: "mine" } },
+              { lockupViewModel: { contentId: "also-mine" } },
+            ],
+          },
+        },
+        { lockupViewModel: { contentId: "other" } },
+        { playlistVideoRenderer: { videoId: "outside-list" } },
+      ],
+      sidebar: { playlistVideoRenderer: { videoId: "extra" } },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValue(
+          new Response(`var ytInitialData = ${JSON.stringify(data)};`),
+        ),
+    );
+    const response = await GET(
+      createRequest("http://localhost/api/youtube/playlist?listId=PLmine"),
+    );
+    expect(
+      (await response.json()).videos.map((v: { url: string }) => v.url),
+    ).toEqual([
+      "https://www.youtube.com/watch?v=mine",
+      "https://www.youtube.com/watch?v=also-mine",
+    ]);
+  });
+
+  it("keeps playlist order and durations through deeply nested provider data", async () => {
+    vi.mocked(runYoutubeWorker).mockRejectedValue(new Error("offline"));
+    const nest = (leaf: string) =>
+      "[".repeat(12_000) + leaf + "]".repeat(12_000);
+    const badge = nest('{"text":"2:23"}');
+    const entry = nest(
+      `{"lockupViewModel":{"contentId":"mine","badges":${badge}}}`,
+    );
+    const data = `{"contents":{"playlistVideoListRenderer":{"contents":[${entry},{"playlistVideoRenderer":{"videoId":"second"}}]}}}`;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(`var ytInitialData = ${data};`)),
+    );
+    const response = await GET(
+      createRequest("http://localhost/api/youtube/playlist?listId=PLdeep"),
+    );
+    expect(response.status).toBe(200);
+    expect((await response.json()).videos).toMatchObject([
+      { duration: 143, url: "https://www.youtube.com/watch?v=mine" },
+      { url: "https://www.youtube.com/watch?v=second" },
+    ]);
+  });
+
+  it("cancels oversized HTML even with a misleading Content-Length and a complete prefix", async () => {
+    vi.mocked(runYoutubeWorker).mockRejectedValue(new Error("offline"));
+    const cancel = vi.fn();
+    const body = new ReadableStream(
+      {
+        start(controller) {
+          controller.enqueue(
+            new TextEncoder().encode('var ytInitialData = {"contents":[]};'),
+          );
+          controller.enqueue(new Uint8Array(4 * 1024 * 1024));
+        },
+        pull(controller) {
+          controller.close();
+        },
+        cancel,
+      },
+      { highWaterMark: 0 },
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValue(
+          new Response(body, { headers: { "content-length": "8" } }),
+        ),
+    );
+    const response = await GET(
+      createRequest("http://localhost/api/youtube/playlist?listId=PLhuge"),
+    );
+    expect(response.status).toBe(500);
+    expect(cancel).toHaveBeenCalledOnce();
   });
 
   it("should fall back to parsing YouTube playlist HTML if yt-search throws an error", async () => {

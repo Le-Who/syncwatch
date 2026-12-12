@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { checkRedisRateLimit } from "@/lib/redis-rate-limit";
-import { runYoutubeWorker } from "@/lib/youtube-worker";
+import { readYoutubeText, runYoutubeWorker } from "@/lib/youtube-worker";
 import { LRUCache } from "@/lib/lru-cache";
 import { getAppRouteClientIp } from "@/lib/rate-limit";
 
@@ -49,9 +49,9 @@ async function searchWithGoogleApi(query: string, apiKey: string) {
 
   const res = await fetch(url.toString(), {
     signal: AbortSignal.timeout(4000),
+    cache: "no-store",
   });
-  if (!res.ok) throw new Error("Google API Error: " + res.status);
-  const data = await res.json();
+  const data = JSON.parse(await readYoutubeText(res, 256 * 1024));
 
   if (!data.items) return { videos: [] };
 

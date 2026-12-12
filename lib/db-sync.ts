@@ -1,8 +1,13 @@
 import { SupabaseClient } from "@supabase/supabase-js";
 import { getRedisClient } from "./redis-rate-limit";
-import { getRedisRoom } from "./redis-actor";
+import { expireRedisRoom, getRedisRoom } from "./redis-actor";
 import { normalizeRoomState, RoomState } from "./types";
 import { v5 as uuidv5 } from "uuid";
+import {
+  localDirtyRooms,
+  markLocalDirty,
+  MARK_DIRTY_FUNCTION,
+} from "./dirty-rooms";
 
 const SYNCWATCH_NAMESPACE = "1b671a64-40d5-491e-99b0-da01ff1f3341";
 
@@ -18,21 +23,22 @@ function getDeterministicUUID(roomId: string): string {
   return uuidv5(roomId, SYNCWATCH_NAMESPACE);
 }
 
-const writeBehindQueue = new Set<string>();
-
 const WORKER_INTERVAL_MS = 10_000;
 const SNAPSHOT_TIMEOUT_MS = 8_000;
 
-const MARK_DIRTY = `
-  local previous = redis.call("ZSCORE", KEYS[1], ARGV[1])
-  local score = tonumber(ARGV[2])
-  if previous then score = math.max(score - ${WORKER_INTERVAL_MS}, tonumber(previous) + 1) end
-  return redis.call("ZADD", KEYS[1], score, ARGV[1])
-`;
+const MARK_DIRTY =
+  MARK_DIRTY_FUNCTION +
+  "return mark_dirty(KEYS[1], ARGV[1], tonumber(ARGV[2]))";
 
 const COMPLETE_DIRTY = `
+  if KEYS[3] and redis.call("GET", KEYS[3]) ~= ARGV[4] then return 0 end
   if redis.call("ZSCORE", KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
   if ARGV[3] == "" then
+    if ARGV[5] == "discard" then
+      redis.call("DEL", KEYS[2])
+    elseif redis.call("TTL", KEYS[2]) == -1 then
+      redis.call("EXPIRE", KEYS[2], 86400)
+    end
     return redis.call("ZREM", KEYS[1], ARGV[1])
   end
   return redis.call("ZADD", KEYS[1], ARGV[3], ARGV[1])
@@ -56,7 +62,7 @@ export async function isSystemDegraded(): Promise<boolean> {
       return false;
     }
   }
-  return writeBehindQueue.size > 2000;
+  return localDirtyRooms.size > 2000;
 }
 
 export const markRoomForSync = (roomId: string) => {
@@ -66,7 +72,7 @@ export const markRoomForSync = (roomId: string) => {
       .eval(MARK_DIRTY, 1, "pending_db_syncs", roomId, Date.now())
       .catch((e) => console.error("Redis queue error:", e));
   } else {
-    writeBehindQueue.add(roomId);
+    markLocalDirty(roomId);
   }
 };
 
@@ -78,7 +84,7 @@ export const persistRoomState = (
   markRoomForSync(room.id);
 };
 
-const forcePersistRoom = async (
+export const forcePersistRoom = async (
   room: RoomState,
   supabase: SupabaseClient | null,
 ) => {
@@ -93,14 +99,16 @@ const forcePersistRoom = async (
   const controller = new AbortController();
   const deadline = setTimeout(() => controller.abort(), SNAPSHOT_TIMEOUT_MS);
   try {
-    const { error } = await supabase
-      .rpc("sync_room_state", {
+    const { error, data, status } = await supabase
+      .rpc("commit_room_snapshot", {
         p_room_id: getDeterministicUUID(room.id),
         p_owner_id: getDeterministicUUID(
           Object.values(room.participants).find((p) => p.role === "owner")
             ?.id || room.id,
         ),
         p_state: {
+          roomKey: room.id,
+          storageEpoch: room.storageEpoch ?? "0",
           name: room.name,
           mediaRun: room.mediaRun ?? 0,
           sequence: room.sequence,
@@ -149,11 +157,10 @@ const forcePersistRoom = async (
       .abortSignal(controller.signal);
 
     if (error) throw error;
-  } catch (err: any) {
-    if (err?.code === "22P02") {
-      console.warn(`[Poison Pill] Dropping invalid task:`, err);
-      return;
-    }
+    if (status !== 200 || !["applied", "covered", "retired"].includes(data))
+      throw new Error("Invalid database write receipt");
+    return data as "applied" | "covered" | "retired";
+  } catch (err) {
     console.error(`Fatal error persisting room ${room.id}`, err);
     throw err;
   } finally {
@@ -164,15 +171,23 @@ const forcePersistRoom = async (
 export async function loadRoomFromDB(
   roomId: string,
   supabase: SupabaseClient | null,
+  holdsLease?: () => Promise<boolean>,
 ): Promise<RoomState | null> {
   if (!supabase) return null;
   const controller = new AbortController();
   const deadline = setTimeout(() => controller.abort(), SNAPSHOT_TIMEOUT_MS);
   try {
-    const { data: rows, error, status, count } = await supabase
-      .from("rooms")
-      .select("state", { count: "exact" })
-      .eq("id", getDeterministicUUID(roomId))
+    const identity = {
+      p_key: roomId,
+      p_legacy_id: getDeterministicUUID(roomId),
+    };
+    const {
+      data: rows,
+      error,
+      status,
+      count,
+    } = await supabase
+      .rpc("read_room_snapshot", identity, { count: "exact" })
       .abortSignal(controller.signal);
 
     if (error) throw error;
@@ -184,17 +199,58 @@ export async function loadRoomFromDB(
     ) {
       throw new Error("Invalid room lookup response");
     }
-    if (!rows.length) return null;
-
-    const dbState = rows[0]?.state;
+    const row = rows[0];
     if (
-      !dbState ||
-      typeof dbState !== "object" ||
-      Array.isArray(dbState) ||
-      typeof dbState.name !== "string" ||
-      !Array.isArray(dbState.playlist)
-    ) {
+      rows.length &&
+      (typeof row?.vacant !== "boolean" ||
+        row.vacant !== (row.state === null) ||
+        (row.vacant && row.epoch === "0"))
+    )
+      throw new Error("Invalid room reservation");
+    const absent = !rows.length || row.vacant;
+    const dbState = absent ? null : row?.state;
+    if (
+      !absent &&
+      (!dbState ||
+        typeof dbState !== "object" ||
+        Array.isArray(dbState) ||
+        typeof dbState.name !== "string" ||
+        !Array.isArray(dbState.playlist))
+    )
       throw new Error("Stored room snapshot is invalid");
+
+    const priorEpoch = rows.length ? row.epoch : "0";
+    if (typeof priorEpoch !== "string" || !/^(0|[1-9]\d*)$/.test(priorEpoch))
+      throw new Error("Invalid room epoch");
+    let storageEpoch = priorEpoch;
+    if (holdsLease) {
+      if (!(await holdsLease()))
+        throw new Error("Room hydration lease expired");
+      const claim = await supabase
+        .rpc("claim_room", {
+          ...identity,
+          p_epoch: priorEpoch,
+          p_version: absent ? null : (dbState.version ?? 1),
+        })
+        .abortSignal(controller.signal);
+      if (claim.error) throw claim.error;
+      if (
+        claim.status !== 200 ||
+        claim.data !== String(BigInt(priorEpoch) + BigInt(1))
+      )
+        throw new Error("Invalid room authority response");
+      storageEpoch = claim.data;
+    }
+    if (absent) {
+      return holdsLease
+        ? normalizeRoomState({
+            id: roomId,
+            name: "Room " + roomId,
+            generation: crypto.randomUUID(),
+            storageEpoch,
+            settings: { shuffle: false },
+          })
+        : null;
     }
 
     const {
@@ -208,6 +264,7 @@ export async function loadRoomFromDB(
     return normalizeRoomState({
       id: roomId,
       generation: crypto.randomUUID(),
+      storageEpoch,
       name: dbState.name || `Room ${roomId}`,
       settings: {
         autoplayNext: true,
@@ -306,48 +363,85 @@ async function syncQueue(supabase: SupabaseClient, mode: "worker" | "flush") {
       : redis.zrangebyscore(key, "-inf", "+inf", "WITHSCORES");
     queue = scoredQueue(await rows.catch(() => []));
   } else {
-    queue = Array.from(writeBehindQueue)
+    queue = Array.from(localDirtyRooms.keys())
       .slice(0, worker ? 50 : undefined)
       .map((roomId) => ({ roomId }));
-    for (const { roomId } of queue) writeBehindQueue.delete(roomId);
-    if (writeBehindQueue.size > 3000) {
-      console.warn(
-        "Write-behind queue exceeded 3000 items. Dropping oldest to prevent OOM.",
-      );
-      for (const id of writeBehindQueue) {
-        if (writeBehindQueue.size <= 2000) break;
-        writeBehindQueue.delete(id);
-      }
-    }
   }
 
   async function syncRoom({ roomId, score }: (typeof queue)[number]) {
+    const localMark = localDirtyRooms.get(roomId);
     const lock = `db_sync_lock:${roomId}`;
-    let owner: string | undefined;
+    const token = crypto.randomUUID();
+    let acquired = false;
+    let writing = false;
     try {
-      const room = await getRedisRoom(roomId);
-      if (room && worker && redis) {
-        const token = crypto.randomUUID();
-        if ((await redis.set(lock, token, "PX", 10_000, "NX")) !== "OK") return;
-        owner = token;
+      if (redis) {
+        acquired = (await redis.set(lock, token, "PX", 10_000, "NX")) === "OK";
+        if (!acquired) {
+          if (worker)
+            await redis.eval(
+              COMPLETE_DIRTY,
+              1,
+              key,
+              roomId,
+              score!,
+              Date.now(),
+            );
+          return;
+        }
       }
-      if (room) await forcePersistRoom(room, supabase);
+      const room = await getRedisRoom(roomId);
+      let discard = false;
+      if (room) {
+        writing = true;
+        discard = (await forcePersistRoom(room, supabase)) !== "applied";
+      }
       if (redis) {
         await redis
-          .eval(COMPLETE_DIRTY, 1, key, roomId, score!, "")
+          .eval(
+            COMPLETE_DIRTY,
+            3,
+            key,
+            "room_state:" + roomId,
+            lock,
+            roomId,
+            score!,
+            "",
+            token,
+            discard ? "discard" : "keep",
+          )
           .catch(() => {});
+      } else if (localMark === localDirtyRooms.get(roomId)) {
+        localDirtyRooms.delete(roomId);
+        if (discard) await expireRedisRoom(roomId, 0);
       }
     } catch {
-      if (!redis) writeBehindQueue.add(roomId);
-      else if (worker) {
-        const retryAt = Date.now() + (owner ? 60_000 : 0);
-        await redis
-          .eval(COMPLETE_DIRTY, 1, key, roomId, score!, retryAt)
-          .catch(() => {});
+      if (!redis) {
+        if (localMark && localMark === localDirtyRooms.get(roomId)) {
+          localDirtyRooms.delete(roomId);
+          localDirtyRooms.set(roomId, localMark);
+        }
+      } else if (worker) {
+        const retryAt = Date.now() + (writing ? 60_000 : 0);
+        await (
+          acquired
+            ? redis.eval(
+                COMPLETE_DIRTY,
+                3,
+                key,
+                "room_state:" + roomId,
+                lock,
+                roomId,
+                score!,
+                retryAt,
+                token,
+              )
+            : redis.eval(COMPLETE_DIRTY, 1, key, roomId, score!, retryAt)
+        ).catch(() => {});
       }
     } finally {
-      if (owner && redis) {
-        await redis.eval(RELEASE_LOCK, 1, lock, owner).catch(() => {});
+      if (acquired && redis) {
+        await redis.eval(RELEASE_LOCK, 1, lock, token).catch(() => {});
       }
     }
   }

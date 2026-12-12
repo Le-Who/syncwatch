@@ -12,14 +12,44 @@ optional for older clients.
 An unanswered join keeps the room, nickname and participant across transport
 changes. Each connected transport sends it once with a fresh request ID.
 Explicit disconnect cancels the join. A reply carrying a retired request ID
-cannot initialize the room. A terminal connection error or initial join
-rejection returns the user to the join form.
+cannot initialize the room. A presence refresh during a rejoin has its own
+request ID. The join can still establish a new generation if the refresh
+never answers. If the refresh answers first, a late join can complete the
+handshake without reverting that generation. A terminal connection error or
+initial join rejection returns the user to the join form.
 
 Membership changes can increment the room version without advancing playback.
 Within a generation, full snapshots compare sequence first and version second.
 The reducer still accepts an equal pair for a fresh recovery frame. Compact
-events preserve the version of the latest full snapshot. Standalone presence
-events do not carry these counters.
+events preserve the version of the latest full snapshot.
+
+A delayed departure can erase a rejoin. A per-participant counter would
+also have to order ownership and leader changes across participants and
+retain removal markers. Instead, each presence event carries the committed
+public roster, leader, room ID, generation, version and sequence as a second
+Socket.IO argument. Older clients keep their first argument. The cost grows
+with the participant count and is independent of chat and playlist size.
+
+Within one room generation the client retains the roster with the greatest
+version it has received. A presence event replaces the roster only if newer.
+A full snapshot can supply missing metadata while retaining a newer roster.
+Compact playback leaves both roster and metadata versions unchanged. These
+three cases preserve the maximum by induction, assuming a version identifies
+one committed roster. A correlated change of generation resets both versions.
+In `session-recovery.test.ts`, all 720 orders of five presence events and
+one full snapshot converge after a departure, ownership handoff and rejoin.
+
+A presence sequence ahead of local playback prompts a snapshot request.
+So does a different generation or an unversioned event, except that a legacy
+room still accepts legacy deltas until it sees a versioned roster. Requests
+coalesce for up to 15 seconds. If the gap grows during a request, compare
+the reply's full sequence with the new target. A compact seek that skips
+a sequence can hide a missing rename, so it also triggers a refresh. A
+delayed broadcast below that target leaves the request active. If an
+unversioned change arrived during a request or a larger gap remains after
+its reply, ask again. Retry an unanswered refresh every 15 seconds while
+connected to that room. A current reply, disconnect or sleep cancels the
+timer. Legacy deltas alone provide no ordering guarantee.
 
 The server reserves a join before its first asynchronous step and processes
 same-room joins in order so slower hydration cannot replace a newer snapshot or

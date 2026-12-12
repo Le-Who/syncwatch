@@ -180,6 +180,12 @@ export class InMemoryRoomRepository extends SerializedRoomRepository {
 }
 
 export class RedisRoomRepository extends SerializedRoomRepository {
+  constructor(
+    now: Clock = Date.now,
+    private readonly durable = false,
+  ) {
+    super(now);
+  }
   async get(roomId: string) {
     return (await getRedisRoom(roomId)) as RoomState | null;
   }
@@ -189,7 +195,7 @@ export class RedisRoomRepository extends SerializedRoomRepository {
     expectedVersion: number,
     next: RoomState,
   ) {
-    return setRedisRoomCAS(roomId, next, expectedVersion);
+    return setRedisRoomCAS(roomId, next, expectedVersion, this.durable);
   }
 
   async mutatePlayback(
@@ -198,6 +204,7 @@ export class RedisRoomRepository extends SerializedRoomRepository {
     actor: Pick<Participant, "id">,
   ): Promise<PlaybackMutationResult> {
     if (!getRedisClient()) {
+      if (this.durable) return super.mutatePlayback(roomId, command, actor);
       return this.serialize(roomId, async () =>
         mutateLocalPlayback(roomId, command, actor.id, this.now()),
       );
@@ -209,6 +216,7 @@ export class RedisRoomRepository extends SerializedRoomRepository {
       command.payload,
       actor.id,
       "compact",
+      this.durable,
     );
     if (!result.success) {
       if (result.missingParticipant)
@@ -238,3 +246,7 @@ export class RedisRoomRepository extends SerializedRoomRepository {
 }
 
 export const roomRepository: RoomRepository = new RedisRoomRepository();
+export const durableRoomRepository: RoomRepository = new RedisRoomRepository(
+  Date.now,
+  true,
+);

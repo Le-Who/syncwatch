@@ -1,5 +1,5 @@
 import { io, Socket } from "socket.io-client";
-import type { RoomEvent } from "./room-events";
+import type { RoomEvent, RoomPresence } from "./room-events";
 import type { CommandAcknowledgement } from "./room-command-contract";
 import { commandNonceSchema } from "./command-nonce";
 import type { PlaybackHealth } from "./types";
@@ -27,6 +27,7 @@ export class RoomSocketService {
     nickname: string;
     participantId: string;
     id?: string;
+    refreshed?: boolean;
   } | null = null;
   private sessionUpgrade: {
     roomId: string;
@@ -68,14 +69,19 @@ export class RoomSocketService {
       this.joinRequest.roomId === payload.room.id &&
       this.joinRequest.id === payload.snapshotRequestId,
     );
-    if (joined) this.joinRequest = null;
-    const authoritativeRecovery = Boolean(
+    const snapshot = Boolean(
       this.snapshotRequest &&
       this.snapshotRequest.roomId === payload.room.id &&
       this.snapshotRequest.id === payload.snapshotRequestId,
     );
-    if (payload.snapshotRequestId && !joined && !authoritativeRecovery) return;
-    if (authoritativeRecovery) this.snapshotRequest = null;
+    if (payload.snapshotRequestId && !joined && !snapshot) return;
+    const authoritativeRecovery =
+      snapshot || (joined && !this.joinRequest?.refreshed);
+    if (joined) this.joinRequest = null;
+    if (snapshot) {
+      if (this.joinRequest) this.joinRequest.refreshed = true;
+      this.snapshotRequest = null;
+    }
     this.emitRoomEvent({
       type: "room_state",
       room: payload.room,
@@ -93,34 +99,57 @@ export class RoomSocketService {
     });
   };
 
-  private readonly handleParticipantJoined = (participant: any) => {
-    this.emitRoomEvent({ type: "participant_joined", participant });
+  private readonly handleParticipantJoined = (
+    participant: any,
+    presence?: RoomPresence,
+  ) => {
+    this.emitRoomEvent({ type: "participant_joined", participant, presence });
   };
 
-  private readonly handleParticipantReconnected = (participant: any) => {
-    this.emitRoomEvent({ type: "participant_reconnected", participant });
+  private readonly handleParticipantReconnected = (
+    participant: any,
+    presence?: RoomPresence,
+  ) => {
+    this.emitRoomEvent({
+      type: "participant_reconnected",
+      participant,
+      presence,
+    });
   };
 
-  private readonly handleParticipantDisconnected = ({ participantId }: any) => {
-    this.emitRoomEvent({ type: "participant_disconnected", participantId });
+  private readonly handleParticipantDisconnected = (
+    { participantId }: any,
+    presence?: RoomPresence,
+  ) => {
+    this.emitRoomEvent({
+      type: "participant_disconnected",
+      participantId,
+      presence,
+    });
   };
 
-  private readonly handleParticipantLeft = ({
-    participantId,
-    ownerId,
-  }: any) => {
+  private readonly handleParticipantLeft = (
+    { participantId, ownerId }: any,
+    presence?: RoomPresence,
+  ) => {
     this.emitRoomEvent({
       type: "participant_left",
       participantId,
+      presence,
       ownerId: ownerId ?? null,
     });
   };
 
-  private readonly handleParticipantHealth = ({
-    participantId,
-    health,
-  }: any) => {
-    this.emitRoomEvent({ type: "participant_health", participantId, health });
+  private readonly handleParticipantHealth = (
+    { participantId, health }: any,
+    presence?: RoomPresence,
+  ) => {
+    this.emitRoomEvent({
+      type: "participant_health",
+      participantId,
+      health,
+      presence,
+    });
   };
 
   private readonly handleSessionUpgraded = ({ participantId }: any) => {
@@ -284,7 +313,8 @@ export class RoomSocketService {
     if (!request || request.id || !this.socket?.connected) return;
     const { roomId, nickname, participantId } = request;
     request.id = crypto.randomUUID();
-    this.snapshotRequest = { roomId, id: request.id };
+    request.refreshed = false;
+    this.snapshotRequest = null;
     this.socket.emit("join_room", {
       roomId,
       nickname,

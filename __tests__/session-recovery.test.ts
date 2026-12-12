@@ -9,7 +9,7 @@ import {
 } from "vitest";
 import { useStore } from "../lib/store";
 import { roomSocketService } from "../lib/socket";
-import { roomWithParticipants } from "./helpers/room-fixtures";
+import { participant, roomWithParticipants } from "./helpers/room-fixtures";
 import type {
   CommandAcknowledgement,
   RoomCommandEnvelope,
@@ -17,22 +17,34 @@ import type {
 import { InMemoryRoomRepository } from "../lib/room-repository";
 import { RoomCommandService } from "../lib/room-command-service";
 import { RoomEventBus } from "../lib/room-event-bus";
-import { joinParticipant } from "../lib/participant-lifecycle";
+import {
+  joinParticipant,
+  markParticipantDisconnected,
+  removeParticipantAfterGrace,
+} from "../lib/participant-lifecycle";
+import {
+  emitRoomEventToSocketIo,
+  roomPresence,
+  type RoomEvent,
+  type RoomPresence,
+} from "../lib/room-events";
+import { sanitizeRoom } from "../lib/types";
 import { COMMAND_REJECTION_MESSAGES } from "../lib/room-command-service";
 
 const transport = vi.hoisted(() => {
-  const handlers = new Map<string, Set<(data?: any) => void>>();
+  type Handler = (data?: any, presence?: RoomPresence) => void;
+  const handlers = new Map<string, Set<Handler>>();
   const sent: Array<{ event: string; data: any }> = [];
   return {
     connected: true,
     active: true,
     sent,
-    on(event: string, handler: (data?: any) => void) {
+    on(event: string, handler: Handler) {
       const listeners = handlers.get(event) ?? new Set();
       listeners.add(handler);
       handlers.set(event, listeners);
     },
-    off(event: string, handler: (data?: any) => void) {
+    off(event: string, handler: Handler) {
       handlers.get(event)?.delete(handler);
     },
     emit(event: string, data: any) {
@@ -44,10 +56,10 @@ const transport = vi.hoisted(() => {
     disconnect() {
       this.connected = false;
     },
-    receive(event: string, data?: any) {
+    receive(event: string, data?: any, presence?: RoomPresence) {
       if (event === "disconnect") this.connected = false;
       if (event === "connect") this.connected = true;
-      for (const handler of handlers.get(event) ?? []) handler(data);
+      for (const handler of handlers.get(event) ?? []) handler(data, presence);
     },
   };
 });
@@ -119,6 +131,7 @@ beforeEach(() => {
     commandSequence: 10,
     canonicalDeliveryVersion: 0,
     fullRoomSequence: undefined,
+    presenceVersion: undefined,
     pendingPlayback: undefined,
     commandError: null,
     lastCommandAcknowledgement: null,
@@ -266,7 +279,9 @@ it("keeps membership rejoin correlation when duplicate rejection pairs precede a
     version: 12,
   };
   await repository.expire(originalRoom.id, 0);
-  expect(await repository.compareAndSet(originalRoom.id, 0, replacement)).toBe(true);
+  expect(await repository.compareAndSet(originalRoom.id, 0, replacement)).toBe(
+    true,
+  );
   finishJoin(replacement);
   expect(useStore.getState().room?.generation).toBe("replacement-lifetime");
   expect(useStore.getState().room?.sequence).toBe(12);
@@ -514,6 +529,274 @@ it.each([
     expect(await repository.get(upgradedRoom.id)).toEqual(upgradedRoom);
   },
 );
+
+it("recovers a dropped rename after a compact seek and a lost refresh reply", () => {
+  const room = useStore.getState().room!;
+  const latest = {
+    ...room,
+    sequence: room.sequence + 2,
+    version: room.version + 2,
+    name: "Renamed",
+    playback: { ...room.playback, basePosition: 32 },
+  };
+  const requests = () =>
+    transport.sent.filter(({ event }) => event === "request_room_state");
+  transport.receive("playback_updated", {
+    serverTime: Date.now(),
+    playback: {
+      ...latest.playback,
+      mediaItemId: room.currentMediaId,
+      mediaRun: room.mediaRun,
+      generation: room.generation,
+      sequence: latest.sequence,
+    },
+  });
+  expect(requests()).toHaveLength(1);
+  transport.receive("room_state", { room, serverTime: Date.now() });
+  vi.advanceTimersByTime(15000);
+  expect(requests()).toHaveLength(2);
+  const answer = (index: number) =>
+    transport.receive("room_state", {
+      room: latest,
+      serverTime: Date.now(),
+      snapshotRequestId: requests()[index].data.snapshotRequestId,
+    });
+  answer(0);
+  expect(useStore.getState().room?.name).toBe(room.name);
+  answer(1);
+  expect(useStore.getState().room).toMatchObject({
+    name: latest.name,
+    playback: { basePosition: 32 },
+  });
+  vi.advanceTimersByTime(30000);
+  expect(requests()).toHaveLength(2);
+});
+
+it("retries a silent presence refresh while connected and stops on sleep", () => {
+  const requests = () =>
+    transport.sent.filter(({ event }) => event === "request_room_state");
+  transport.receive("participant_disconnected", { participantId: "p1" });
+  expect(requests()).toHaveLength(1);
+  vi.advanceTimersByTime(15000);
+  expect(requests()).toHaveLength(2);
+  useStore.getState().suspendConnection();
+  vi.advanceTimersByTime(30000);
+  expect(requests()).toHaveLength(2);
+});
+
+it("refreshes for unversioned peer events without letting a lost reply block future recovery", () => {
+  const room = useStore.getState().room!;
+  const requests = () =>
+    transport.sent.filter(({ event }) => event === "request_room_state");
+  const stale = { participantId: "p1", ownerId: "p0" };
+  transport.receive("participant_left", stale);
+  transport.receive("participant_left", stale);
+  expect(requests()).toHaveLength(1);
+  expect(useStore.getState().room).toBe(room);
+  vi.advanceTimersByTime(16_000);
+  transport.receive("participant_left", stale);
+  expect(requests()).toHaveLength(2);
+  transport.receive("room_state", {
+    room: {
+      ...room,
+      version: room.version + 1,
+      participants: { p0: room.participants.p0 },
+    },
+    serverTime: Date.now(),
+    snapshotRequestId: requests().at(-1)!.data.snapshotRequestId,
+  });
+  expect(useStore.getState().room?.participants.p1).toBeUndefined();
+});
+
+it.each([false, true])(
+  "keeps a pending rejoin correlated when a peer refresh answers first=%s",
+  (refreshFirst) => {
+    const initial = useStore.getState().room!;
+    const joined = { ...initial, generation: "joined" };
+    const newer = { ...initial, generation: "newer" };
+    roomSocketService.joinRoom(initial.id, "p0", "p0");
+    transport.receive(
+      "participant_health",
+      { participantId: "p1", health: "idle" },
+      roomPresence(joined),
+    );
+    const request = transport.sent.find(
+      ({ event }) => event === "request_room_state",
+    )!.data;
+    const answer = () =>
+      transport.receive("room_state", {
+        room: newer,
+        serverTime: Date.now(),
+        snapshotRequestId: request.snapshotRequestId,
+      });
+    if (refreshFirst) answer();
+    finishJoin(joined);
+    expect(useStore.getState().room?.generation).toBe(
+      refreshFirst ? "newer" : "joined",
+    );
+    if (!refreshFirst) answer();
+    expect(useStore.getState().room?.generation).toBe("newer");
+  },
+);
+
+it("rechecks unversioned membership changes that overlap an earlier snapshot", () => {
+  const room = useStore.getState().room!;
+  const requests = () =>
+    transport.sent.filter(({ event }) => event === "request_room_state");
+  const answer = (snapshot: typeof room) =>
+    transport.receive("room_state", {
+      room: snapshot,
+      serverTime: Date.now(),
+      snapshotRequestId: requests().at(-1)!.data.snapshotRequestId,
+    });
+  const away = markParticipantDisconnected(room, "p1", 1000, "socket-p1");
+  const gone = removeParticipantAfterGrace(away, "p1", 19_000);
+  transport.receive("participant_disconnected", { participantId: "p1" });
+  transport.receive("participant_left", { participantId: "p1", ownerId: "p0" });
+  expect(requests()).toHaveLength(1);
+  answer(sanitizeRoom(away));
+  expect(requests()).toHaveLength(2);
+  answer(sanitizeRoom(gone));
+  expect(useStore.getState().room?.participants.p1).toBeUndefined();
+  expect(requests()).toHaveLength(2);
+});
+
+it.each([false, true])(
+  "rechecks a growing command gap with intervening playback=%s",
+  (compact) => {
+    const room = useStore.getState().room!;
+    const requests = () =>
+      transport.sent.filter(({ event }) => event === "request_room_state");
+    const earlier = { ...room, sequence: 2, version: 3, name: "Earlier" };
+    const latest = { ...room, sequence: 3, version: 5, name: "Latest" };
+    const health = { participantId: "p1", health: "idle" };
+    transport.receive("participant_health", health, roomPresence(earlier));
+    transport.receive("participant_health", health, roomPresence(latest));
+    if (compact) {
+      transport.receive("playback_updated", {
+        playback: {
+          ...room.playback,
+          mediaItemId: room.currentMediaId,
+          mediaRun: room.mediaRun,
+          generation: room.generation,
+          sequence: latest.sequence + 1,
+        },
+        serverTime: Date.now(),
+      });
+    }
+    expect(requests()).toHaveLength(1);
+    const answer = (snapshot: typeof room) =>
+      transport.receive("room_state", {
+        room: snapshot,
+        serverTime: Date.now(),
+        snapshotRequestId: requests().at(-1)!.data.snapshotRequestId,
+      });
+    answer(earlier);
+    expect(requests()).toHaveLength(2);
+    answer(latest);
+    expect(useStore.getState().room?.name).toBe("Latest");
+    expect(useStore.getState().room?.sequence).toBe(compact ? 4 : 3);
+    expect(requests()).toHaveLength(2);
+  },
+);
+
+it("converges across every order of five cross-node presence updates and a full snapshot", async () => {
+  const original = {
+    ...roomWithParticipants(2, { ownerId: "p1", leaderId: "p1" }),
+    generation: "active",
+  };
+  const away = markParticipantDisconnected(original, "p1", 1000, "socket-p1");
+  const back = joinParticipant(away, participant("p1"), 2000, "return");
+  const stall = structuredClone(back);
+  stall.version++;
+  stall.participants.p1.playbackHealth = "error";
+  const renamed = {
+    ...stall,
+    version: stall.version + 1,
+    sequence: stall.sequence + 1,
+    name: "Renamed",
+  };
+  const gone = removeParticipantAfterGrace(
+    markParticipantDisconnected(renamed, "p1", 3000, "return"),
+    "p1",
+    19_000,
+  );
+  const latest = joinParticipant(
+    gone,
+    { ...participant("p1"), nickname: "Fresh" },
+    20_000,
+    "fresh",
+  );
+  const events: RoomEvent[] = [
+    {
+      type: "participant_disconnected",
+      participantId: "p1",
+      presence: roomPresence(away),
+    },
+    {
+      type: "participant_reconnected",
+      participant: roomPresence(back).participants.p1,
+      presence: roomPresence(back),
+    },
+    {
+      type: "participant_health",
+      participantId: "p1",
+      health: "error",
+      presence: roomPresence(stall),
+    },
+    { type: "room_state", room: sanitizeRoom(renamed), serverTime: 3000 },
+    {
+      type: "participant_left",
+      participantId: "p1",
+      ownerId: "p0",
+      presence: roomPresence(gone),
+    },
+    {
+      type: "participant_joined",
+      participant: roomPresence(latest).participants.p1,
+      presence: roomPresence(latest),
+    },
+  ];
+  const messages: string[] = [];
+  const origin = new RoomEventBus(
+    () => {},
+    { publish: (_channel, message) => messages.push(message) },
+    "origin",
+  );
+  const io = {
+    to: () => ({ emit: transport.receive.bind(transport) }),
+  } as unknown as import("socket.io").Server;
+  const peer = new RoomEventBus(
+    (id, event) => emitRoomEventToSocketIo(io, id, event),
+    null,
+    "peer",
+  );
+  for (const event of events) await origin.publish(original.id, event);
+  expect(messages.join("")).not.toContain("connectionIds");
+  function* orders(remaining: string[]): Generator<string[]> {
+    if (!remaining.length) yield [];
+    for (const current of remaining) {
+      for (const rest of orders(remaining.filter((item) => item !== current)))
+        yield [current, ...rest];
+    }
+  }
+  let checked = 0;
+  const expected = roomPresence(latest);
+  for (const order of orders(messages)) {
+    useStore.setState({
+      room: sanitizeRoom(original),
+      presenceVersion: undefined,
+      fullRoomSequence: original.sequence,
+    });
+    for (const message of order) peer.handleRemote(JSON.parse(message));
+    const room = useStore.getState().room!;
+    expect(room.participants).toEqual(expected.participants);
+    expect(room.leaderId).toBeNull();
+    expect(room.name).toBe("Renamed");
+    checked++;
+  }
+  expect(checked).toBe(720);
+});
 
 it("recovers a lost first join reply with a fresh request on each transport", async () => {
   const room = useStore.getState().room!;
@@ -836,11 +1119,7 @@ it.each(["switch-room", "disconnect", "new-upgrade"])(
         room,
         participantId: "new-room-participant",
       });
-      roomSocketService.connect(
-        room.id,
-        "New",
-        "new-room-participant",
-      );
+      roomSocketService.connect(room.id, "New", "new-room-participant");
       finishJoin(room);
       if (action === "new-upgrade")
         roomSocketService.upgradeSession(room.id, 20, "new-room-session");
@@ -876,11 +1155,7 @@ it.each(["switch-room", "disconnect"])(
         room,
         participantId: "new-room-participant",
       });
-      roomSocketService.connect(
-        room.id,
-        "New",
-        "new-room-participant",
-      );
+      roomSocketService.connect(room.id, "New", "new-room-participant");
       finishJoin(room);
     } else {
       transport.receive("disconnect");

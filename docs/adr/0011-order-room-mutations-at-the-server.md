@@ -1,9 +1,9 @@
 # Order room mutations at the server
 
 The server owns the shared playback timeline. Room mutation functions apply
-changes in memory. The command service owns ordering, version updates,
-persistence scheduling, and event publication. Fast mutations use Redis Lua to
-apply authorization and the change atomically against the current leader and
+changes in memory. The repository commits the version and any pending database
+work together. The command service publishes events after commit. Fast mutations
+use Redis Lua to apply authorization and the change atomically against the current leader and
 participant role. The role and leader policy lives in TypeScript. Lua compares
 the snapshots and returns a conflict if they have changed, so TypeScript can
 reload and recheck authorization. Slow mutations use compare-and-swap and retry
@@ -44,19 +44,36 @@ entry and is replaced on write.
 The socket takes a snapshot of the command's room and participant before the
 first asynchronous check. The repository checks that participant on every
 attempt. A later identity change cannot supply a different sender. The local
-playback path shares the per-room ordering of queue commands. The local cache
-owns a detached room and applies the playback change without yielding between
-validation and commit. Only the timeline, history and counters change. A
+playback path shares the per-room ordering of queue commands. In memory-only
+rooms the local cache owns a detached room and applies the playback change
+without yielding between validation and commit. Only the timeline, history
+and counters change. A
 successful write renews the entry. Full reads and writes still copy the room.
 This avoids copying a 500-item playlist on every seek without introducing
 separate keys for permissions and playback.
 
-The command service receives the room ID, sequence, server time and canonical
-playback. Redis still loads the authorization snapshot and rewrites the
-complete stored document, but returns only those fields on the wire to the
-gateway. The worker reads current state by ID. Only the bounded history
-determines duplicates. The last playback nonce can outlive the history
-after a restore or a run of playlist edits.
+Redis keeps one JSON string per room. JSON whitespace marks the start of the
+format and separates membership, metadata and the timeline. JSON string
+encoders escape those characters in field values. The gateway reads the
+membership prefix for authorization. Lua rechecks membership and updates the
+timeline suffix by byte offset, padding shorter replacements with spaces.
+Playback therefore leaves queue and chat bytes untouched. The gateway receives
+the room ID, sequence, server time and canonical playback.
+
+Legacy strings remain readable. Rewriting the whole room through Lua's JSON
+encoder rounded playlist durations and changed empty arrays to objects. On
+the first successful playback change, Lua checks that the legacy bytes still
+match the gateway's read before installing its reformatted metadata and the
+updated timeline. A concurrent rename forces a retry even if permissions
+are unchanged. A full compare-and-swap also writes the new format. Both
+the gateway and Lua treat an absent legacy version as one.
+
+When a durable commit records pending work, the room stays in Redis without
+an expiry. Each later commit advances the pending score, even on a gateway
+without a database connection. Otherwise a worker finishing an older write
+could erase the newer request. The worker reads current state by room ID.
+Only the bounded history determines duplicates. The last playback nonce can
+outlive the history after a restore or a run of playlist edits.
 
 The browser sends ordered IDs for a reorder. The server keeps the original
 items and appends any unmentioned items in their current order. Metadata in a

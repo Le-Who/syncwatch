@@ -2,6 +2,9 @@ import { getRedisClient } from "./redis-rate-limit";
 import * as permissions from "./permissions";
 import { normalizeRoomState } from "./types";
 import type { PlaybackSnapshot } from "./room-playback";
+import { READ_ROOM_PARTS, readRedisMembers } from "./redis-room-format";
+import { MARK_DIRTY_FUNCTION } from "./dirty-rooms";
+import { guardMutation } from "./room-shutdown";
 
 const MAX_AUTH_SNAPSHOT_RETRIES = 32;
 
@@ -11,6 +14,8 @@ function waitForAuthorizationRetry(attempt: number) {
 }
 
 const LUA_FAST_MUTATION = `
+  ${READ_ROOM_PARTS}
+  ${MARK_DIRTY_FUNCTION}
   local room_key = KEYS[1]
   local mutation_type = ARGV[1]
   local mutation_payload = cjson.decode(ARGV[2])
@@ -19,13 +24,14 @@ const LUA_FAST_MUTATION = `
   local authorized_leader_id = ARGV[5]
   local authorized_role = ARGV[6]
 
-  local val = redis.call("get", room_key)
-  if not val then return "ROOM_NOT_FOUND" end
+  local room, bytes, raw = read_timeline(room_key)
+  if not room then return "ROOM_NOT_FOUND" end
+  if not bytes and raw ~= ARGV[10] then return "VERSION_CONFLICT" end
+  local members = bytes and read_members(room_key) or room
+  if raw then room = cjson.decode(ARGV[12]) end
 
-  local room = cjson.decode(val)
-
-  local participant = room.participants[participant_id]
-  if not participant then return "UNAUTHORIZED" end
+  local participant = members.participants[participant_id]
+  if not participant then return "NOT_PARTICIPANT" end
 
   if type(mutation_payload.nonce) == "string" and type(room.processedCommandNonces) == "table" then
     for _, processed_nonce in ipairs(room.processedCommandNonces) do
@@ -34,8 +40,8 @@ const LUA_FAST_MUTATION = `
   end
 
   local active_leader_id = ""
-  if type(room.leaderId) == "string" and room.participants[room.leaderId] ~= nil then
-    active_leader_id = room.leaderId
+  if type(members.leaderId) == "string" and members.participants[members.leaderId] ~= nil then
+    active_leader_id = members.leaderId
   end
   local participant_role = participant.role
   if participant_role ~= "owner" and participant_role ~= "moderator" and participant_role ~= "viewer" then
@@ -44,6 +50,7 @@ const LUA_FAST_MUTATION = `
   if active_leader_id ~= authorized_leader_id or participant_role ~= authorized_role then
     return "VERSION_CONFLICT"
   end
+  if ARGV[8] ~= "1" then return "UNAUTHORIZED" end
 
   if mutation_type == "buffering" then return "NO_CHANGE" end
   if mutation_payload.mediaRun ~= (room.mediaRun or 0) or mutation_payload.roomGeneration ~= (room.generation or "legacy") then
@@ -90,7 +97,17 @@ const LUA_FAST_MUTATION = `
   end
 
   local data = cjson.encode(room)
-  redis.call("set", room_key, data, "EX", 86400)
+  local dirty = ARGV[9] == "1" or redis.call("ZSCORE", KEYS[2], room.id)
+  if dirty then mark_dirty(KEYS[2], room.id, now) end
+  local suffix = string.sub(data, 2)
+  if bytes then
+    local offset = redis.call("STRLEN", room_key) - bytes
+    redis.call("SETRANGE", room_key, offset, suffix .. string.rep(" ", math.max(0, bytes - #suffix)))
+  else
+    redis.call("SET", room_key, ARGV[11] .. suffix)
+  end
+  if dirty then redis.call("PERSIST", room_key)
+  else redis.call("EXPIRE", room_key, 86400) end
   if ARGV[7] == "compact" then
     return cjson.encode({
       id = room.id, sequence = room.sequence, lastActivity = now,
@@ -98,15 +115,16 @@ const LUA_FAST_MUTATION = `
       generation = room.generation, playback = playback
     })
   end
-  return data
+  return redis.call("GET", room_key)
 `;
 
-export async function executeFastMutation(
+async function commitFastMutation(
   roomId: string,
   mutationType: string,
   payload: any,
   participantId: string,
   reply: "compact" | "full" = "full",
+  durable = false,
 ): Promise<
   | { success: true; state: PlaybackSnapshot }
   | { success: false; error: string; missingParticipant?: boolean }
@@ -117,11 +135,11 @@ export async function executeFastMutation(
   }
 
   try {
+    const key = `room_state:${roomId}`;
     for (let attempt = 0; attempt < MAX_AUTH_SNAPSHOT_RETRIES; attempt++) {
-      const serializedRoom = await redisClient.get(`room_state:${roomId}`);
-      if (!serializedRoom) return { success: false, error: "ROOM_NOT_FOUND" };
-
-      const room = normalizeRoomState(JSON.parse(serializedRoom));
+      const snapshot = await readRedisMembers(redisClient, key);
+      if (!snapshot) return { success: false, error: "ROOM_NOT_FOUND" };
+      const { room, legacy } = snapshot;
       const participant = room.participants[participantId];
       if (!Object.hasOwn(room.participants, participantId))
         return {
@@ -129,22 +147,16 @@ export async function executeFastMutation(
           error: "UNAUTHORIZED",
           missingParticipant: true,
         };
-      if (
-        payload?.nonce &&
-        room.processedCommandNonces?.includes(payload.nonce)
-      )
-        return { success: false, error: "DUPLICATE" };
-      if (
-        !permissions.getParticipantPermissions(room, participantId)
-          .canControlPlayback
-      ) {
-        return { success: false, error: "UNAUTHORIZED" };
-      }
+      const allowed = permissions.getParticipantPermissions(
+        room,
+        participantId,
+      ).canControlPlayback;
 
       const result = await redisClient.eval(
         LUA_FAST_MUTATION,
-        1,
-        "room_state:" + roomId,
+        2,
+        key,
+        "pending_db_syncs",
         mutationType,
         JSON.stringify(payload),
         participantId,
@@ -152,6 +164,11 @@ export async function executeFastMutation(
         room.leaderId ?? "",
         participant.role,
         reply,
+        allowed ? "1" : "0",
+        durable ? "1" : "0",
+        legacy?.raw ?? "",
+        legacy?.prefix ?? "",
+        legacy?.timeline ?? "",
       );
 
       if (typeof result === "string") {
@@ -159,6 +176,13 @@ export async function executeFastMutation(
           return {
             success: true,
             state: normalizeRoomState(JSON.parse(result)),
+          };
+        }
+        if (result === "NOT_PARTICIPANT") {
+          return {
+            success: false,
+            error: "UNAUTHORIZED",
+            missingParticipant: true,
           };
         }
         if (result === "VERSION_CONFLICT") {
@@ -175,3 +199,5 @@ export async function executeFastMutation(
     return { success: false, error: "LUA_ERROR" };
   }
 }
+
+export const executeFastMutation = guardMutation(commitFastMutation);

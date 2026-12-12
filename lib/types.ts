@@ -81,6 +81,7 @@ export interface RoomState {
   currentMediaId: string | null;
   mediaRun?: number;
   generation?: string;
+  storageEpoch?: string;
   nextMediaId?: string | null;
   shufflePlayedIds?: string[];
   leaderId: string | null;
@@ -248,6 +249,7 @@ export function normalizeRoomState(input: LegacyRoomStateInput): RoomState {
         ? input.mediaRun
         : 0,
     generation: input.generation || "legacy",
+    ...(input.storageEpoch !== undefined && { storageEpoch: input.storageEpoch }),
     nextMediaId: playlist.some((item) => item.id === input.nextMediaId)
       ? input.nextMediaId
       : null,
@@ -295,13 +297,29 @@ export function normalizeRoomState(input: LegacyRoomStateInput): RoomState {
   };
 }
 
+function stripPrivateFields(participant: Participant) {
+  delete participant.sessionToken;
+  delete participant.connectionIds;
+  return participant;
+}
+
+export function sanitizeParticipants(
+  participants: RoomState["participants"],
+): RoomState["participants"] {
+  return Object.fromEntries(
+    Object.entries(participants).map(([id, participant]) => [
+      id,
+      stripPrivateFields(normalizeParticipant(id, participant)),
+    ]),
+  );
+}
+
 export function sanitizeRoom(room: RoomState): RoomState {
   const snapshot = normalizeRoomState(room);
   delete snapshot.processedCommandNonces;
-  for (const participant of Object.values(snapshot.participants)) {
-    delete participant.sessionToken;
-    delete participant.connectionIds;
-  }
+  delete snapshot.storageEpoch;
+  for (const participant of Object.values(snapshot.participants))
+    stripPrivateFields(participant);
   return snapshot;
 }
 

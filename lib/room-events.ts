@@ -1,4 +1,5 @@
 import type { Server } from "socket.io";
+import { sanitizeParticipants } from "./types";
 import type {
   CanonicalPlaybackStatus,
   Participant,
@@ -19,6 +20,20 @@ export interface CanonicalPlayback {
   lastActionNonce?: string;
 }
 
+export function roomPresence(room: RoomState) {
+  const { id, version, sequence, leaderId } = room;
+  return {
+    id,
+    generation: room.generation ?? "legacy",
+    version,
+    sequence,
+    leaderId,
+    participants: sanitizeParticipants(room.participants),
+  };
+}
+
+export type RoomPresence = ReturnType<typeof roomPresence>;
+
 export type RoomEvent =
   | {
       type: "room_state";
@@ -32,6 +47,9 @@ export type RoomEvent =
       playback: CanonicalPlayback;
       serverTime: number;
     }
+  | PresenceEvent;
+
+export type PresenceEvent = { presence?: RoomPresence } & (
   | { type: "participant_joined"; participant: Participant }
   | { type: "participant_reconnected"; participant: Participant }
   | { type: "participant_disconnected"; participantId: string }
@@ -44,7 +62,8 @@ export type RoomEvent =
       type: "participant_health";
       participantId: string;
       health: PlaybackHealth;
-    };
+    }
+);
 
 export type LocalRoomEventEmitter = (roomId: string, event: RoomEvent) => void;
 
@@ -77,28 +96,16 @@ export function emitRoomEventToSocketIo(
       });
       return;
     case "participant_joined":
-      room.emit("participant_joined", event.participant);
-      return;
     case "participant_reconnected":
-      room.emit("participant_reconnected", event.participant);
-      return;
     case "participant_disconnected":
-      room.emit("participant_disconnected", {
-        participantId: event.participantId,
-      });
-      return;
     case "participant_left":
-      room.emit("participant_left", {
-        participantId: event.participantId,
-        ownerId: event.ownerId,
-      });
+    case "participant_health": {
+      const { type, presence, ...fields } = event;
+      const payload = "participant" in fields ? fields.participant : fields;
+      if (presence) room.emit(type, payload, presence);
+      else room.emit(type, payload);
       return;
-    case "participant_health":
-      room.emit("participant_health", {
-        participantId: event.participantId,
-        health: event.health,
-      });
-      return;
+    }
     default:
       return assertNever(event);
   }

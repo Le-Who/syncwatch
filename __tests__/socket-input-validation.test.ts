@@ -71,10 +71,9 @@ function connect(database: unknown = null, participantId = "participant") {
 function databaseResult(result: unknown | (() => Promise<unknown>)) {
   const read = typeof result === "function" ? result : async () => result;
   return {
-    from: () => ({
-      select: () => ({
-        eq: () => ({ abortSignal: read }),
-      }),
+    rpc: (name: string) => ({
+      abortSignal:
+        name === "claim_room" ? async () => ({ data: "1", status: 200 }) : read,
     }),
   };
 }
@@ -391,17 +390,69 @@ describe("single room per connection", () => {
 });
 
 describe("connection storage failures", () => {
+  it("rereads after a competing claim before installing the winner", async () => {
+    let reads = 0;
+    const claims: unknown[] = [];
+    const database = createClient("http://127.0.0.1", "fixture", {
+      auth: { persistSession: false },
+      global: {
+        fetch: async (url, init) => {
+          const body = JSON.parse(String(init?.body));
+          if (String(url).endsWith("/claim_room")) {
+            claims.push(body);
+            return claims.length === 1
+              ? Response.json({ code: "40001" }, { status: 409 })
+              : Response.json("9007199254740994");
+          }
+          reads++;
+          return Response.json(
+            [
+              {
+                epoch: reads === 1 ? "0" : "9007199254740993",
+                vacant: false,
+                state: { name: "Read " + reads, version: reads, playlist: [] },
+              },
+            ],
+            { headers: { "content-range": "0-0/1" } },
+          );
+        },
+      },
+    });
+    const client = connect(database);
+    await client.receive("join_room", { roomId: "saved" });
+    expect(claims).toMatchObject([
+      { p_version: 1, p_epoch: "0" },
+      { p_version: 2, p_epoch: "9007199254740993" },
+    ]);
+    expect(setRedisRoomCAS).toHaveBeenCalledOnce();
+    expect(await repository.get("saved")).toMatchObject({
+      name: "Read 2",
+      storageEpoch: "9007199254740994",
+    });
+    expect(JSON.stringify(client.messages)).not.toContain("storageEpoch");
+  });
+
   it("aborts a stalled restore without creating an empty room and permits retry", async () => {
     vi.useFakeTimers();
     let aborted = false;
     const database = createClient("http://127.0.0.1", "fixture", {
       auth: { persistSession: false },
       global: {
-        fetch: async (_, init) => {
+        fetch: async (url, init) => {
+          if (String(url).endsWith("/claim_room")) return Response.json("1");
           if (aborted)
-            return Response.json([{ state: { name: "Saved", playlist: [] } }], {
-              headers: { "content-range": "0-0/1" },
-            });
+            return Response.json(
+              [
+                {
+                  epoch: "0",
+                  vacant: false,
+                  state: { name: "Saved", playlist: [] },
+                },
+              ],
+              {
+                headers: { "content-range": "0-0/1" },
+              },
+            );
           return new Promise<Response>((_, reject) => {
             init?.signal?.addEventListener("abort", () => {
               aborted = true;

@@ -11,6 +11,7 @@ import { PlaybackIntentManager } from "../playback-intent-manager";
 import { InMemoryRoomRepository } from "../room-repository";
 import { RoomCommandService } from "../room-command-service";
 import { RoomEventBus } from "../room-event-bus";
+import type { RoomEvent } from "../room-events";
 
 const socketDouble = vi.hoisted(() => {
   const handlers = new Map<string, Array<(payload?: any) => void>>();
@@ -204,6 +205,7 @@ describe("useStore", () => {
       useStore.setState({
         room: null,
         fullRoomSequence: undefined,
+        presenceVersion: undefined,
         pendingPlayback: undefined,
         serverClockOffset: 0,
         isConnected: false,
@@ -329,6 +331,97 @@ describe("useStore", () => {
       role: "owner",
       connection: "connected",
       playbackHealth: "buffering",
+    });
+  });
+
+  it("keeps a fresh roster through late departure, health, ownership, and full snapshot delivery", () => {
+    const original = {
+      ...roomWithParticipants(3, { leaderId: "p0" }),
+      generation: "one",
+    };
+    act(() => {
+      useStore.getState().init();
+      useStore.setState({
+        room: original,
+        participantId: "p2",
+        isConnected: true,
+      });
+    });
+    const deliver = (event: RoomEvent) =>
+      act(() =>
+        vi.mocked(roomSocketService.onRoomEvent).mock.calls[0][0](event),
+      );
+    const restored = {
+      ...participant("p0"),
+      nickname: "Returned",
+      playbackHealth: "ready" as const,
+    };
+    const latest = {
+      id: original.id,
+      generation: original.generation,
+      version: 7,
+      sequence: 2,
+      participants: {
+        p0: restored,
+        p1: participant("p1", "owner"),
+        p2: participant("p2"),
+      },
+      leaderId: null,
+    };
+    const joined = {
+      type: "participant_joined" as const,
+      participant: restored,
+      presence: latest,
+    };
+    const oldHealth = {
+      type: "participant_health" as const,
+      participantId: "p0",
+      health: "error" as const,
+      presence: { ...latest, version: 4, participants: original.participants },
+    };
+    const oldLeave = {
+      type: "participant_left" as const,
+      participantId: "p0",
+      ownerId: "p1",
+      presence: {
+        ...latest,
+        version: 6,
+        participants: {
+          p1: latest.participants.p1,
+          p2: latest.participants.p2,
+        },
+      },
+    };
+    deliver(joined);
+    expect(useStore.getState().room?.participants).toEqual(latest.participants);
+    expect(roomSocketService.requestRoomState).toHaveBeenCalledOnce();
+    deliver(oldHealth);
+    deliver(oldLeave);
+    deliver({
+      type: "room_state",
+      room: { ...original, version: 2, sequence: 2, name: "Updated" },
+      serverTime: Date.now(),
+    });
+    expect(useStore.getState().room).toMatchObject({
+      name: "Updated",
+      sequence: 2,
+      participants: latest.participants,
+      leaderId: null,
+    });
+    const replacement = { ...original, generation: "two", name: "Restored" };
+    deliver({
+      type: "room_state",
+      room: replacement,
+      serverTime: Date.now(),
+      authoritativeRecovery: true,
+    });
+    deliver(oldLeave);
+    expect(useStore.getState().room).toEqual(replacement);
+    deliver({
+      type: "room_state",
+      room: replacement,
+      serverTime: Date.now(),
+      authoritativeRecovery: true,
     });
   });
 

@@ -11,6 +11,10 @@ function clearAll() {
 
 const mockRedis = {
   get: async (key: string) => store.get(key) ?? null,
+  getrange: async (key: string, start: number, end: number) =>
+    Buffer.from(store.get(key) ?? "")
+      .subarray(start, end + 1)
+      .toString(),
 
   set: async (key: string, value: string, ...args: any[]) => {
     if (args.includes("NX") && store.has(key)) return null;
@@ -133,6 +137,8 @@ const mockRedis = {
 
   eval: async (script: string, numKeys: number, ...args: any[]) => {
     const key = args[0] as string;
+    const keys = args.slice(0, numKeys);
+    args = [key, ...args.slice(numKeys)];
 
     if (
       script.includes("decoded.version") &&
@@ -140,6 +146,7 @@ const mockRedis = {
     ) {
       const newState = args[1] as string;
       const expectedVersion = Number(args[2]);
+      if (keys[2] && store.get(keys[2]) !== args[6]) return 0;
       const existing = store.get(key);
       if (!existing) {
         if (expectedVersion !== 0) return 0;
@@ -148,7 +155,8 @@ const mockRedis = {
       }
       const decoded = JSON.parse(existing);
       if (
-        decoded.version === expectedVersion &&
+        (typeof decoded.version === "number" ? decoded.version : 1) ===
+          expectedVersion &&
         (decoded.generation || "legacy") === args[3]
       ) {
         store.set(key, newState);
@@ -195,6 +203,7 @@ const mockRedis = {
       ) {
         return "VERSION_CONFLICT";
       }
+      if (args[8] !== "1") return "UNAUTHORIZED";
 
       let changed = false;
       if (
@@ -236,7 +245,8 @@ const mockRedis = {
         const newRate = payload.rate;
         if (typeof newRate === "number" && newRate >= 0.25 && newRate <= 4.0) {
           if (room.playback.status === "playing") {
-            const elapsed = Math.max(0, now - room.playback.baseTimestamp) / 1000;
+            const elapsed =
+              Math.max(0, now - room.playback.baseTimestamp) / 1000;
             room.playback.basePosition += elapsed * room.playback.rate;
             room.playback.baseTimestamp = now;
           }

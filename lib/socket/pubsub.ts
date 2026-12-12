@@ -76,7 +76,7 @@ export function setupPubSubListeners(
       const envelope = isRoomEventEnvelope(data)
         ? data
         : legacyEnvelope(roomId, data);
-      if (envelope) eventBus.handleRemote(envelope);
+      if (envelope?.roomId === roomId) eventBus.handleRemote(envelope);
     } catch (error) {
       console.error("PubSub parse error:", error);
     }

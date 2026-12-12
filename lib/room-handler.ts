@@ -9,8 +9,7 @@ import { RoomEventBus } from "./room-event-bus";
 import { emitRoomEventToSocketIo } from "./room-events";
 import { pubClient } from "./redis-actor";
 import { RoomCommandService } from "./room-command-service";
-import { roomRepository } from "./room-repository";
-import { persistRoomState } from "./db-sync";
+import { roomRepository, durableRoomRepository } from "./room-repository";
 
 export function createEmptyRoom(id: string, name: string): RoomState {
   return normalizeRoomState({
@@ -41,9 +40,8 @@ export function registerRoomHandlers(
 
   handleConnectionEvents(io, socket, supabase, context, eventBus);
   const commandService = new RoomCommandService({
-    repository: roomRepository,
+    repository: supabase ? durableRoomRepository : roomRepository,
     eventBus,
-    schedulePersistence: (room) => persistRoomState(room, supabase),
   });
   handleCommandEvents(io, socket, supabase, context, commandService, eventBus);
 }

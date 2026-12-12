@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import yts from "yt-search";
 import * as rateLimit from "@/lib/redis-rate-limit";
 
@@ -12,8 +12,14 @@ vi.mock("@/lib/redis-rate-limit");
 vi.mock("worker_threads", () => {
   const { EventEmitter } = require("events");
   class MockWorker extends EventEmitter {
-    constructor(_code: string, options: any) {
+    constructor(
+      _code: string,
+      private options: any,
+    ) {
       super();
+    }
+    postMessage() {
+      const options = this.options;
       setTimeout(async () => {
         if (options.workerData.query === "silent-exit") {
           this.emit("exit", 0);
@@ -28,13 +34,15 @@ vi.mock("worker_threads", () => {
           const ytsModule = await import("yt-search");
           const ytsMock = ytsModule.default as unknown as import("vitest").Mock;
           const res = await ytsMock(options.workerData.query);
-          this.emit("message", { success: true, data: res });
+          this.emit("message", res);
         } catch (err: any) {
-          this.emit("message", { success: false, error: err.message });
+          this.emit("error", err);
         }
       }, 0);
     }
-    terminate() {}
+    async terminate() {
+      this.emit("exit", 0);
+    }
   }
   return {
     default: { Worker: MockWorker },
@@ -45,12 +53,22 @@ vi.mock("worker_threads", () => {
 
 describe("GET /api/youtube/search", () => {
   let GET: typeof import("../route").GET;
+  const mockProvider = (google = vi.fn()) =>
+    vi.stubGlobal("fetch", (url: string) =>
+      url.startsWith("https://www.youtube.com/")
+        ? Promise.resolve(new Response("<html/>"))
+        : google(url),
+    );
   beforeEach(async () => {
     vi.resetModules();
     vi.resetAllMocks();
     GET = (await import("../route")).GET;
     vi.mocked(rateLimit.checkRedisRateLimit).mockResolvedValue(true);
     delete process.env.YOUTUBE_API_KEY;
+    mockProvider();
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   const createRequest = (url: string, ip: string = "127.0.0.1") => {
@@ -183,11 +201,36 @@ describe("GET /api/youtube/search", () => {
     }
   });
 
+  it("falls back when Google's decoded body exceeds 256 KiB", async () => {
+    vi.stubEnv("YOUTUBE_API_KEY", "test-only");
+    mockProvider(
+      vi
+        .fn()
+        .mockResolvedValue(
+          Response.json({ items: [], padding: "é".repeat(131_072) }),
+        ),
+    );
+    vi.mocked(yts).mockResolvedValueOnce({
+      videos: [{ title: "Scraped", url: "https://youtu.be/ok" }],
+    } as any);
+    try {
+      const response = await GET(
+        createRequest("http://localhost/api/youtube/search?q=big"),
+      );
+      expect((await response.json()).videos).toEqual([
+        expect.objectContaining({ title: "Scraped" }),
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("bypasses Google for one minute after five failures", async () => {
     const time = vi.spyOn(Date, "now").mockReturnValue(1000);
     const google = vi.fn().mockRejectedValue(new Error("offline"));
     vi.stubEnv("YOUTUBE_API_KEY", "test-only");
-    vi.stubGlobal("fetch", google);
+    mockProvider(google);
     vi.mocked(yts).mockResolvedValue({ videos: [] } as any);
     const lookup = (i: number) =>
       GET(createRequest(`http://localhost/api/youtube/search?q=breaker${i}`));
@@ -206,7 +249,7 @@ describe("GET /api/youtube/search", () => {
 
   it("returns 503 if both the Google API and its fallback fail", async () => {
     vi.stubEnv("YOUTUBE_API_KEY", "test-only");
-    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("unavailable")));
+    mockProvider(vi.fn().mockRejectedValue(new Error("unavailable")));
     vi.mocked(yts).mockRejectedValueOnce(new Error("worker failed"));
     try {
       const response = await GET(

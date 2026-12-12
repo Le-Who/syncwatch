@@ -57,32 +57,33 @@ describe("Redis Rate Limit & Persistence Fallbacks", () => {
 
   it("normalizes a legacy persisted room during database hydration", async () => {
     const supabase = {
-      from: () => ({
-        select: () => ({
-          eq: () => ({
-            abortSignal: async () => ({
-              status: 200,
-              count: 1,
-              data: [
-                {
-                  state: {
-                    name: "Legacy Database Room",
-                    settings: { autoplayNext: true, looping: false },
-                    playlist: [],
-                    playback: {
-                      status: "buffering",
-                      basePosition: 6,
-                      baseTimestamp: 1,
-                      rate: 1,
-                      updatedBy: "legacy",
+      rpc: (name: string) => ({
+        abortSignal: async () =>
+          name === "claim_room"
+            ? { data: "1", status: 200 }
+            : {
+                status: 200,
+                count: 1,
+                data: [
+                  {
+                    epoch: "0",
+                    vacant: false,
+                    state: {
+                      name: "Legacy Database Room",
+                      settings: { autoplayNext: true, looping: false },
+                      playlist: [],
+                      playback: {
+                        status: "buffering",
+                        basePosition: 6,
+                        baseTimestamp: 1,
+                        rate: 1,
+                        updatedBy: "legacy",
+                      },
+                      version: 1,
                     },
-                    version: 1,
                   },
-                },
-              ],
-            }),
-          }),
-        }),
+                ],
+              },
       }),
     };
 

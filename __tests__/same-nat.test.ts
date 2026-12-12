@@ -30,28 +30,29 @@ describe("same NAT admission with the real local limiter", () => {
         join: () => {},
       } as unknown as Socket;
       const db = {
-        from: () => ({
-          select: () => ({
-            eq: () => ({
-              abortSignal: async () => ({
-                status: 200,
-                count: 1,
-                data: [
-                  {
-                    state: {
-                      name: "Hydrated",
-                      participantRoles: [
-                        { id: "owner", role: "owner", joinedAt: 0 },
-                      ],
-                      playlist: [],
-                      version: 1,
-                      sequence: 1,
+        rpc: (name: string) => ({
+          abortSignal: async () =>
+            name === "claim_room"
+              ? { data: "1", status: 200 }
+              : {
+                  status: 200,
+                  count: 1,
+                  data: [
+                    {
+                      epoch: "0",
+                      vacant: false,
+                      state: {
+                        name: "Hydrated",
+                        participantRoles: [
+                          { id: "owner", role: "owner", joinedAt: 0 },
+                        ],
+                        playlist: [],
+                        version: 1,
+                        sequence: 1,
+                      },
                     },
-                  },
-                ],
-              }),
-            }),
-          }),
+                  ],
+                },
         }),
       };
       handleConnectionEvents(
@@ -137,9 +138,7 @@ describe("same NAT admission with the real local limiter", () => {
     const blocked = await POST(request(ip));
     expect(blocked.status).toBe(429);
     expect(Number(blocked.headers.get("retry-after"))).toBeGreaterThan(0);
-    expect(
-      (await POST(request(ip, cookie))).status,
-    ).toBe(200);
+    expect((await POST(request(ip, cookie))).status).toBe(200);
   });
   it("retains the 1000-join coarse same-address abuse ceiling", async () => {
     const ip = randomUUID();

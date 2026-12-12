@@ -1,5 +1,9 @@
 import { NextResponse } from "next/server";
-import { runYoutubeWorker } from "@/lib/youtube-worker";
+import {
+  readYoutubeText,
+  runYoutubeWorker,
+  YoutubeBusyError,
+} from "@/lib/youtube-worker";
 import { z } from "zod";
 import { checkRedisRateLimit } from "@/lib/redis-rate-limit";
 import { getAppRouteClientIp } from "@/lib/rate-limit";
@@ -60,16 +64,17 @@ function bestThumbnail(sources: any): string {
   return best?.url || "";
 }
 
-function findFirstDurationText(node: any): string {
-  if (!node || typeof node !== "object") return "";
-  if (typeof node.text === "string" && parseDurationSeconds(node.text) > 0) {
-    return node.text;
+function findFirstDuration(node: any): number {
+  const pending = [node];
+  while (pending.length) {
+    const value = pending.pop();
+    if (!value || typeof value !== "object") continue;
+    const seconds = parseDurationSeconds(value.text);
+    if (seconds) return seconds;
+    const children = Array.isArray(value) ? value : Object.values(value);
+    for (let i = children.length - 1; i >= 0; i--) pending.push(children[i]);
   }
-  for (const value of Object.values(node)) {
-    const found = findFirstDurationText(value);
-    if (found) return found;
-  }
-  return "";
+  return 0;
 }
 
 function extractJsonAfterMarker(source: string, marker: string): string | null {
@@ -120,7 +125,11 @@ function playlistTitleFromHtml(html: string, data: any): string {
   return "Unknown Playlist";
 }
 
-function mapLockupVideo(lockup: any, listId: string): PlaylistVideo | null {
+function mapLockupVideo(
+  lockup: any,
+  listId: string,
+  inPlaylist: boolean,
+): PlaylistVideo | null {
   if (
     lockup?.contentType &&
     lockup.contentType !== "LOCKUP_CONTENT_TYPE_VIDEO"
@@ -131,7 +140,11 @@ function mapLockupVideo(lockup: any, listId: string): PlaylistVideo | null {
   const watchEndpoint =
     lockup?.rendererContext?.commandContext?.onTap?.innertubeCommand
       ?.watchEndpoint;
-  if (watchEndpoint?.playlistId && watchEndpoint.playlistId !== listId)
+  if (
+    watchEndpoint?.playlistId
+      ? watchEndpoint.playlistId !== listId
+      : !inPlaylist
+  )
     return null;
   const videoId =
     (typeof lockup?.contentId === "string" && lockup.contentId) ||
@@ -147,12 +160,10 @@ function mapLockupVideo(lockup: any, listId: string): PlaylistVideo | null {
   const thumbnail = bestThumbnail(
     lockup?.contentImage?.thumbnailViewModel?.image?.sources,
   );
-  const duration = parseDurationSeconds(findFirstDurationText(lockup));
-
   return {
     title,
     videoId,
-    duration: { seconds: duration },
+    duration: { seconds: findFirstDuration(lockup) },
     thumbnail,
     author: author || undefined,
   };
@@ -188,21 +199,53 @@ function parseYouTubePlaylistHtml(
 
   const data = JSON.parse(jsonSource);
   const videos = new Map<string, PlaylistVideo>();
-  function collect(node: any) {
-    if (!node || typeof node !== "object") return;
-    if (node.lockupViewModel) add(mapLockupVideo(node.lockupViewModel, listId));
-    if (node.playlistVideoRenderer)
-      add(mapPlaylistVideoRenderer(node.playlistVideoRenderer, listId));
-    for (const value of Object.values(node)) collect(value);
+  const standalone = new Map<string, PlaylistVideo>();
+  const fields = [
+    "contents",
+    "twoColumnBrowseResultsRenderer",
+    "singleColumnBrowseResultsRenderer",
+    "tabs",
+    "tabRenderer",
+    "content",
+    "sectionListRenderer",
+    "itemSectionRenderer",
+    "richGridRenderer",
+    "richItemRenderer",
+  ];
+  let hasList = false;
+  const pending = [{ node: data, inPlaylist: false }];
+  while (pending.length) {
+    const { node, inPlaylist } = pending.pop()!;
+    if (!node || typeof node !== "object") continue;
+    if (Array.isArray(node)) {
+      for (let i = node.length - 1; i >= 0; i--) {
+        if (node[i] && typeof node[i] === "object")
+          pending.push({ node: node[i], inPlaylist });
+      }
+      continue;
+    }
+    if (node.playlistVideoListRenderer) {
+      const list = node.playlistVideoListRenderer;
+      if (!list.playlistId || list.playlistId === listId) {
+        hasList = true;
+        pending.push({ node: list.contents, inPlaylist: true });
+      }
+      continue;
+    }
+    const video = node.lockupViewModel
+      ? mapLockupVideo(node.lockupViewModel, listId, inPlaylist)
+      : mapPlaylistVideoRenderer(node.playlistVideoRenderer, listId);
+    const target = inPlaylist ? videos : standalone;
+    if (video && !target.has(video.videoId)) target.set(video.videoId, video);
+    for (let i = fields.length - 1; i >= 0; i--) {
+      const child = node[fields[i]];
+      if (child) pending.push({ node: child, inPlaylist });
+    }
   }
-  function add(video: PlaylistVideo | null) {
-    if (video && !videos.has(video.videoId)) videos.set(video.videoId, video);
-  }
-  collect(data);
 
   return {
     title: playlistTitleFromHtml(html, data),
-    videos: Array.from(videos.values()),
+    videos: Array.from((hasList ? videos : standalone).values()),
   };
 }
 
@@ -212,6 +255,7 @@ async function fetchPlaylistWithHtmlFallback(
   const url = `https://www.youtube.com/playlist?list=${encodeURIComponent(listId)}&hl=en`;
   const response = await fetch(url, {
     signal: AbortSignal.timeout(6000),
+    cache: "no-store",
     headers: {
       "user-agent":
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36",
@@ -220,11 +264,7 @@ async function fetchPlaylistWithHtmlFallback(
     },
   });
 
-  if (!response.ok) {
-    throw new Error(`YouTube playlist HTML failed: ${response.status}`);
-  }
-
-  return parseYouTubePlaylistHtml(await response.text(), listId);
+  return parseYouTubePlaylistHtml(await readYoutubeText(response), listId);
 }
 
 function mapApiVideos(result: PlaylistResult) {
@@ -262,6 +302,12 @@ export async function GET(request: Request) {
         await runYoutubeWorker({ listId }),
       );
     } catch (primaryError) {
+      if (primaryError instanceof YoutubeBusyError) {
+        return NextResponse.json(
+          { error: "Playlist service temporarily unavailable" },
+          { status: 503 },
+        );
+      }
       console.warn(
         "yt-search playlist failed, using HTML fallback:",
         primaryError,

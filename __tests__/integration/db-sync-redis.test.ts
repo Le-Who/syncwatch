@@ -1,4 +1,5 @@
 /** @vitest-environment node */
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   afterAll,
@@ -16,7 +17,12 @@ import {
   markRoomForSync,
   startDbSyncWorker,
 } from "../../lib/db-sync";
-import { setRedisRoom } from "../../lib/redis-actor";
+import {
+  getRedisRoom,
+  setRedisRoom,
+  setRedisRoomCAS,
+} from "../../lib/redis-actor";
+import { executeFastMutation } from "../../lib/redis-lua";
 import { getRedisClient } from "../../lib/redis-rate-limit";
 import { roomWithParticipants } from "../helpers/room-fixtures";
 
@@ -39,7 +45,11 @@ function database(
 ) {
   return {
     rpc: (_name: string, args: { p_state: { name: string } }) => ({
-      abortSignal: () => write(args.p_state),
+      abortSignal: async () => ({
+        ...(await write(args.p_state)),
+        data: "applied",
+        status: 200,
+      }),
     }),
   } as unknown as SupabaseClient;
 }
@@ -83,13 +93,154 @@ describe.skipIf(!redis)("real Redis persistence queue acknowledgements", () => {
     if (rooms.length) {
       await redis!.zrem("pending_db_syncs", ...rooms);
       await redis!.del(
-        ...rooms.flatMap((id) => [`room_state:${id}`, `db_sync_lock:${id}`]),
+        ...rooms.flatMap((id) => [
+          `room_state:${id}`,
+          `db_sync_lock:${id}`,
+          `hydrate_lock:${id}`,
+        ]),
       );
       rooms.length = 0;
     }
   });
   afterAll(async () => {
     await redis!.quit();
+  });
+
+  it("rejects a cold install after lease replacement and leaves the successor's lock intact", async () => {
+    const { acquireHydrationLease } = await import("../../lib/room-hydration");
+    const room = { ...roomWithParticipants(1), id: randomUUID() };
+    rooms.push(room.id);
+    const key = "hydrate_lock:" + room.id;
+    const lease = await acquireHydrationLease(room.id);
+    expect(await lease.current()).toBe(true);
+    await redis!.set(key, "successor", "PX", 12000);
+    expect(await lease.current()).toBe(false);
+    expect(await setRedisRoomCAS(room.id, room, 0, true, lease.token)).toBe(
+      false,
+    );
+    await lease.release();
+    expect(await redis!.get(key)).toBe("successor");
+    expect(await getRedisRoom(room.id)).toBeNull();
+    expect(await redis!.zscore("pending_db_syncs", room.id)).toBeNull();
+  });
+
+  it.each(["covered", "retired"])(
+    "retires only the unchanged cache on %s",
+    async (receipt) => {
+      const room = await fixture();
+      const db = {
+        rpc: () => ({
+          abortSignal: async () => ({ data: receipt, status: 200 }),
+        }),
+      } as unknown as SupabaseClient;
+      await flushDbSyncQueue(db);
+      expect(await getRedisRoom(room.id)).toBeNull();
+      expect(await redis!.zscore("pending_db_syncs", room.id)).toBeNull();
+      const next = await fixture();
+      const concurrent = {
+        rpc: () => ({
+          abortSignal: async () => {
+            await setRedisRoomCAS(
+              next.id,
+              { ...next, version: next.version + 1 },
+              next.version,
+              true,
+            );
+            return { data: receipt, status: 200 };
+          },
+        }),
+      } as unknown as SupabaseClient;
+      await flushDbSyncQueue(concurrent);
+      expect((await getRedisRoom(next.id))?.version).toBe(next.version + 1);
+      expect(await redis!.zscore("pending_db_syncs", next.id)).not.toBeNull();
+    },
+  );
+
+  it.each(["create", "seek"])(
+    "recovers %s after the accepting process exits without flushing",
+    async (operation) => {
+      const room = { ...roomWithParticipants(1), id: randomUUID() };
+      rooms.push(room.id);
+      if (operation === "seek") await setRedisRoom(room.id, room);
+      const source = `
+      const { RedisRoomRepository } = require("./lib/room-repository.ts");
+      const repository = new RedisRoomRepository(Date.now, true);
+      const room = JSON.parse(process.argv[1]);
+      const write = process.argv[2] === "create"
+        ? repository.compareAndSet(room.id, 0, room)
+        : repository.mutatePlayback(room.id, {
+            type: "seek",
+            payload: { roomGeneration: room.generation, mediaRun: 0, nonce:"child", position:27 }
+          }, {id:"p0"}).then(result => result.status === "applied");
+      write.then(accepted => process.exit(accepted ? 73 : 2));
+    `;
+      const child = spawnSync(
+        process.execPath,
+        [
+          "--require",
+          "tsx/cjs",
+          "--eval",
+          source,
+          JSON.stringify(room),
+          operation,
+        ],
+        { encoding: "utf8", timeout: 10000, windowsHide: true },
+      );
+      expect(child.status, child.stderr).toBe(73);
+      expect(await redis!.zscore("pending_db_syncs", room.id)).not.toBeNull();
+      expect(await redis!.ttl("room_state:" + room.id)).toBe(-1);
+      const writes: unknown[] = [];
+      await flushDbSyncQueue(
+        database(async (state) => {
+          writes.push(state);
+          return { error: null };
+        }),
+      );
+      expect(writes).toMatchObject([
+        {
+          roomKey: room.id,
+          playback: { basePosition: operation === "seek" ? 27 : 0 },
+        },
+      ]);
+      expect(await redis!.zscore("pending_db_syncs", room.id)).toBeNull();
+    },
+    15000,
+  );
+
+  it("queues a committed CAS and playback before the caller can crash, and pins until ACK", async () => {
+    const room = roomWithParticipants(1);
+    room.id = randomUUID();
+    rooms.push(room.id);
+    const key = "room_state:" + room.id;
+    const score = () => redis!.zscore("pending_db_syncs", room.id);
+    expect(await setRedisRoomCAS(room.id, room, 0, true)).toBe(true);
+    expect(await score()).toBe("1000000");
+    expect(await redis!.ttl(key)).toBe(-1);
+    expect(await setRedisRoomCAS(room.id, room, 0, true)).toBe(false);
+    expect(await score()).toBe("1000000");
+    const payload = {
+      position: 4,
+      roomGeneration: room.generation,
+      mediaRun: 0,
+      nonce: randomUUID(),
+    };
+    const seek = () =>
+      executeFastMutation(room.id, "seek", payload, "p0", "compact", true);
+    await expect(seek()).resolves.toMatchObject({ success: true });
+    await expect(seek()).resolves.toMatchObject({ error: "DUPLICATE" });
+    expect(await score()).toBe("1000001");
+    expect((await getRedisRoom(room.id)).version).toBe(room.version + 1);
+    expect(await redis!.ttl(key)).toBe(-1);
+    const writes: unknown[] = [];
+    await flushDbSyncQueue(
+      database(async (state) => {
+        writes.push(state);
+        return { error: null };
+      }),
+    );
+    expect(writes).toMatchObject([{ playback: { basePosition: 4 } }]);
+    expect(await score()).toBeNull();
+    expect(await redis!.ttl(key)).toBeGreaterThan(86390);
   });
 
   it("persists active rooms even when they never stay quiet for five seconds", async () => {
@@ -294,6 +445,7 @@ describe.skipIf(!redis)("real Redis persistence queue acknowledgements", () => {
     release.resolve({ error: null });
     await working;
     expect(await redis!.get(lock)).toBe("new-owner");
+    expect(await redis!.zscore("pending_db_syncs", room.id)).not.toBeNull();
   });
 
   it("backs off the unchanged failing mark for one minute", async () => {
