@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Server, Socket } from "socket.io";
-import type { SupabaseClient } from "@supabase/supabase-js";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { handleConnectionEvents } from "../lib/socket/connection";
 import { InMemoryRoomRepository } from "../lib/room-repository";
 import { RoomEventBus } from "../lib/room-event-bus";
@@ -72,7 +72,9 @@ function databaseResult(result: unknown | (() => Promise<unknown>)) {
   const read = typeof result === "function" ? result : async () => result;
   return {
     from: () => ({
-      select: () => ({ eq: () => ({ single: read, maybeSingle: read }) }),
+      select: () => ({
+        eq: () => ({ abortSignal: read }),
+      }),
     }),
   };
 }
@@ -143,6 +145,126 @@ describe("socket input boundaries", () => {
       { roomId: null },
       { roomId: "" },
       { roomId: "x".repeat(129) },
+      { roomId: "bad\0room" },
+      { roomId: "room", nickname: "bad\udfff" },
+      { roomId: "room", nickname: { name: "bad" } },
+      { roomId: "room", nickname: "x".repeat(51) },
+    ].map((payload) => ({ payload })),
+  )(
+    "rejects invalid join input $payload before creating room state",
+    async ({ payload }) => {
+      const client = connect();
+      await expect(
+        client.receive("join_room", payload),
+      ).resolves.toBeUndefined();
+      expect(client.messages.some(({ event }) => event === "error")).toBe(true);
+      expect(client.rooms.size).toBe(0);
+      expect(setRedisRoomCAS).not.toHaveBeenCalled();
+      expect(persistRoomState).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(
+    [null, undefined, [], {}, { roomId: 12 }].map((payload) => ({ payload })),
+  )(
+    "ignores malformed snapshot request $payload without throwing",
+    async ({ payload }) => {
+      const client = connect();
+      await client.receive("join_room", { roomId: "room" });
+      client.messages.length = 0;
+      await expect(
+        client.receive("request_room_state", payload),
+      ).resolves.toBeUndefined();
+      expect(client.messages).toEqual([]);
+    },
+  );
+
+  it.each([{}, "x".repeat(65)])(
+    "keeps optional snapshot correlation bounded for joins and refreshes",
+    async (snapshotRequestId) => {
+      const client = connect();
+      await client.receive("join_room", { roomId: "room", snapshotRequestId });
+      await client.receive("request_room_state", {
+        roomId: "room",
+        snapshotRequestId,
+      });
+      const snapshots = client.messages.filter(
+        ({ event }) => event === "room_state",
+      );
+      expect(snapshots).toHaveLength(2);
+      expect(
+        snapshots.every(
+          ({ payload }) => payload.snapshotRequestId === undefined,
+        ),
+      ).toBe(true);
+    },
+  );
+
+  it("keeps all 32 live connections and admits a replacement after one leaves", async () => {
+    const roomId = "full";
+    const clients = Array.from({ length: 33 }, () => connect());
+    for (const client of clients) await client.receive("join_room", { roomId });
+    expect(clients[32].rooms.size).toBe(0);
+    expect(clients[32].messages.map(({ event }) => event)).toEqual(["error"]);
+    await clients[0].receive("join_room", { roomId });
+    const sockets = async () =>
+      (await repository.get(roomId))!.participants.participant.connectionIds!;
+    expect(new Set(await sockets())).toEqual(
+      new Set(clients.slice(0, 32).map((c) => c.socketId)),
+    );
+    await clients[1].receive("disconnect");
+    await clients[32].receive("join_room", { roomId });
+    expect(await sockets()).toHaveLength(32);
+    expect(await sockets()).toContain(clients[32].socketId);
+  });
+
+  it.each(
+    [
+      null,
+      undefined,
+      {},
+      { emoji: null },
+      { emoji: { invalid: true } },
+      { emoji: ["🔥"] },
+      { emoji: "x".repeat(50_001) },
+      { emoji: "" },
+    ].map((payload) => ({ payload })),
+  )(
+    "ignores malformed reaction $payload instead of relaying it",
+    async ({ payload }) => {
+      const client = connect();
+      await client.receive("join_room", { roomId: "room" });
+      await expect(
+        client.receive("reaction", payload),
+      ).resolves.toBeUndefined();
+      expect(client.forward).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["🔥", "😂", "💖", "👀", "🤯", "💯"])(
+    "relays the supported reaction %s",
+    async (emoji) => {
+      const client = connect();
+      await client.receive("join_room", { roomId: "room" });
+      await client.receive("reaction", { emoji });
+      expect(client.forward).toHaveBeenCalledExactlyOnceWith("reaction", {
+        emoji,
+      });
+    },
+  );
+
+  it.each(
+    [
+      null,
+      undefined,
+      [],
+      "room",
+      {},
+      { roomId: null },
+      { roomId: "" },
+      { roomId: "x".repeat(129) },
+      { roomId: "bad\0room" },
+      { roomId: "room", nickname: "bad\udfff" },
       { roomId: "room", nickname: { name: "bad" } },
       { roomId: "room", nickname: "x".repeat(51) },
     ].map((payload) => ({ payload })),
@@ -260,7 +382,7 @@ describe("single room per connection", () => {
     const first = client.receive("join_room", { roomId: "first" });
     await vi.waitFor(() => expect(getRedisRoom).toHaveBeenCalledWith("first"));
     const second = client.receive("join_room", { roomId: "second" });
-    resume({ data: null, error: null });
+    resume({ data: [], status: 200, count: 0 });
     await Promise.all([first, second]);
     expect(client.context.currentRoomId).toBe("first");
     expect(client.rooms).toEqual(new Set(["first"]));
@@ -269,6 +391,40 @@ describe("single room per connection", () => {
 });
 
 describe("connection storage failures", () => {
+  it("aborts a stalled restore without creating an empty room and permits retry", async () => {
+    vi.useFakeTimers();
+    let aborted = false;
+    const database = createClient("http://127.0.0.1", "fixture", {
+      auth: { persistSession: false },
+      global: {
+        fetch: async (_, init) => {
+          if (aborted)
+            return Response.json([{ state: { name: "Saved", playlist: [] } }], {
+              headers: { "content-range": "0-0/1" },
+            });
+          return new Promise<Response>((_, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              aborted = true;
+              reject(init.signal?.reason);
+            });
+          });
+        },
+      },
+    });
+    const client = connect(database);
+    const stalled = client.receive("join_room", { roomId: "saved" });
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(aborted).toBe(true);
+    await stalled;
+    expect(client.messages.map(({ event }) => event)).toEqual(["error"]);
+    expect(setRedisRoomCAS).not.toHaveBeenCalled();
+    expect(persistRoomState).not.toHaveBeenCalled();
+
+    await client.receive("join_room", { roomId: "saved" });
+    expect(client.context.currentRoomId).toBe("saved");
+    expect((await repository.get("saved"))?.name).toBe("Saved");
+  });
+
   it("ignores health reads that finish after disconnect so grace still expires", async () => {
     vi.useFakeTimers();
     const client = connect();
@@ -291,8 +447,9 @@ describe("connection storage failures", () => {
 
   it.each([
     { data: null, error: { code: "503", message: "database unavailable" } },
-    { data: { state: null }, error: null },
-    { data: { state: [] }, error: null },
+    { data: null, status: 204, error: null },
+    { data: [{ state: null }], status: 200, count: 1 },
+    { data: [{ state: [] }], status: 200, count: 1 },
   ])(
     "does not replace a failed durable read with an empty room: %j",
     async (result) => {
@@ -309,7 +466,7 @@ describe("connection storage failures", () => {
   );
 
   it("creates a new room only after an absent database row is confirmed", async () => {
-    const client = connect(databaseResult({ data: null, error: null }));
+    const client = connect(databaseResult({ data: [], status: 200, count: 0 }));
     await client.receive("join_room", { roomId: "new-room" });
     expect(client.context.currentRoomId).toBe("new-room");
     expect(
@@ -322,7 +479,7 @@ describe("connection storage failures", () => {
     const read = vi
       .fn()
       .mockRejectedValueOnce(new Error("transport failed"))
-      .mockResolvedValue({ data: null, error: null });
+      .mockResolvedValue({ data: [], status: 200, count: 0 });
     const client = connect(databaseResult(read));
     await expect(
       client.receive("join_room", { roomId: "saved" }),

@@ -1,6 +1,7 @@
 import { getRedisClient } from "./redis-rate-limit";
 import * as permissions from "./permissions";
 import { normalizeRoomState } from "./types";
+import type { PlaybackSnapshot } from "./room-playback";
 
 const MAX_AUTH_SNAPSHOT_RETRIES = 32;
 
@@ -20,22 +21,15 @@ const LUA_FAST_MUTATION = `
 
   local val = redis.call("get", room_key)
   if not val then return "ROOM_NOT_FOUND" end
-  
+
   local room = cjson.decode(val)
-  
+
   local participant = room.participants[participant_id]
   if not participant then return "UNAUTHORIZED" end
 
-  if type(mutation_payload.nonce) == "string" then
-    if room.playback.lastActionNonce == mutation_payload.nonce then
-      return "DUPLICATE"
-    end
-    if type(room.processedCommandNonces) == "table" then
-      for _, processed_nonce in ipairs(room.processedCommandNonces) do
-        if processed_nonce == mutation_payload.nonce then
-          return "DUPLICATE"
-        end
-      end
+  if type(mutation_payload.nonce) == "string" and type(room.processedCommandNonces) == "table" then
+    for _, processed_nonce in ipairs(room.processedCommandNonces) do
+      if processed_nonce == mutation_payload.nonce then return "DUPLICATE" end
     end
   end
 
@@ -51,81 +45,60 @@ const LUA_FAST_MUTATION = `
     return "VERSION_CONFLICT"
   end
 
-  local changed = false
-
-  if mutation_type ~= "buffering" and (mutation_payload.mediaRun ~= (room.mediaRun or 0) or mutation_payload.roomGeneration ~= (room.generation or "legacy")) then
+  if mutation_type == "buffering" then return "NO_CHANGE" end
+  if mutation_payload.mediaRun ~= (room.mediaRun or 0) or mutation_payload.roomGeneration ~= (room.generation or "legacy") then
     return "STALE_MEDIA"
   end
 
-  if mutation_type == "buffering" then
-  elseif mutation_type == "play" or mutation_type == "seek" then
-     if type(mutation_payload.position) == "number" and mutation_payload.position >= 0 then
-        if mutation_type == "play" and room.playback.status == "playing" and not mutation_payload.forceSeek then
-        else
-           if mutation_type == "play" then room.playback.status = "playing" end
-           room.playback.basePosition = mutation_payload.position
-           room.playback.baseTimestamp = now
-           room.playback.updatedBy = participant_id
-           if mutation_payload.nonce then room.playback.lastActionNonce = mutation_payload.nonce end
-           changed = true
-        end
-     end
-  elseif mutation_type == "pause" then
-     if type(mutation_payload.position) == "number" and mutation_payload.position >= 0 then
-        if room.playback.status ~= "paused" then
-           room.playback.status = "paused"
-           room.playback.basePosition = mutation_payload.position
-           room.playback.baseTimestamp = now
-           room.playback.updatedBy = participant_id
-           if mutation_payload.nonce then room.playback.lastActionNonce = mutation_payload.nonce end
-           changed = true
-        end
-     end
-  elseif mutation_type == "update_rate" then
-     local new_rate = mutation_payload.rate
-     if type(new_rate) == "number" and new_rate >= 0.25 and new_rate <= 4.0 then
-        if room.playback.status == "playing" then
-           local elapsed_seconds = (now - room.playback.baseTimestamp) / 1000
-           room.playback.basePosition = room.playback.basePosition + (elapsed_seconds * room.playback.rate)
-           room.playback.baseTimestamp = now
-        end
-        room.playback.rate = new_rate
-        room.playback.updatedBy = participant_id
-        if mutation_payload.nonce then room.playback.lastActionNonce = mutation_payload.nonce end
-        changed = true
-     end
-  elseif mutation_type == "sync_correction" then
-     if type(mutation_payload.position) == "number" and mutation_payload.position >= 0 then
-        room.playback.basePosition = mutation_payload.position
-        room.playback.baseTimestamp = now
-        room.playback.updatedBy = participant_id
-        if mutation_payload.nonce then room.playback.lastActionNonce = mutation_payload.nonce end
-        changed = true
-     end
+  local playback = room.playback
+  if mutation_type == "update_rate" then
+    local rate = mutation_payload.rate
+    if type(rate) ~= "number" or rate < 0.25 or rate > 4 then return "NO_CHANGE" end
+    if playback.status == "playing" then
+      local elapsed = math.max(0, now - playback.baseTimestamp) / 1000
+      playback.basePosition = playback.basePosition + elapsed * playback.rate
+      playback.baseTimestamp = now
+    end
+    playback.rate = rate
+  elseif mutation_type == "play" or mutation_type == "pause" or mutation_type == "seek" or mutation_type == "sync_correction" then
+    local position = mutation_payload.position
+    if type(position) ~= "number" or position < 0 then return "NO_CHANGE" end
+    if mutation_type == "play" then
+      if playback.status == "playing" and not mutation_payload.forceSeek then return "NO_CHANGE" end
+      playback.status = "playing"
+    elseif mutation_type == "pause" then
+      if playback.status == "paused" then return "NO_CHANGE" end
+      playback.status = "paused"
+    end
+    playback.basePosition = position
+    playback.baseTimestamp = now
+  else
+    return "NO_CHANGE"
   end
 
-  if changed then
-     room.version = room.version + 1
-     room.sequence = room.sequence + 1
-     room.lastActivity = now
-     if type(mutation_payload.nonce) == "string" then
-       if type(room.processedCommandNonces) ~= "table" then
-         room.processedCommandNonces = {}
-       end
-       table.insert(room.processedCommandNonces, mutation_payload.nonce)
-       while #room.processedCommandNonces > 256 do
-         table.remove(room.processedCommandNonces, 1)
-       end
-     end
-     
-     local new_val = cjson.encode(room)
-     redis.call("set", room_key, new_val)
-     redis.call("expire", room_key, 86400)
-     
-     return new_val
+  playback.updatedBy = participant_id
+  room.version = room.version + 1
+  room.sequence = room.sequence + 1
+  room.lastActivity = now
+  local nonce = mutation_payload.nonce
+  if type(nonce) == "string" then
+    playback.lastActionNonce = nonce
+    if type(room.processedCommandNonces) ~= "table" then room.processedCommandNonces = {} end
+    local history = room.processedCommandNonces
+    table.insert(history, nonce)
+    while #history > 256 do table.remove(history, 1) end
   end
 
-  return "NO_CHANGE"
+  local data = cjson.encode(room)
+  redis.call("set", room_key, data, "EX", 86400)
+  if ARGV[7] == "compact" then
+    return cjson.encode({
+      id = room.id, sequence = room.sequence, lastActivity = now,
+      currentMediaId = room.currentMediaId, mediaRun = room.mediaRun,
+      generation = room.generation, playback = playback
+    })
+  end
+  return data
 `;
 
 export async function executeFastMutation(
@@ -133,7 +106,11 @@ export async function executeFastMutation(
   mutationType: string,
   payload: any,
   participantId: string,
-): Promise<{ success: boolean; state?: any; error?: string }> {
+  reply: "compact" | "full" = "full",
+): Promise<
+  | { success: true; state: PlaybackSnapshot }
+  | { success: false; error: string; missingParticipant?: boolean }
+> {
   const redisClient = getRedisClient();
   if (!redisClient) {
     return { success: false, error: "REDIS_REQUIRED" };
@@ -146,7 +123,17 @@ export async function executeFastMutation(
 
       const room = normalizeRoomState(JSON.parse(serializedRoom));
       const participant = room.participants[participantId];
-      if (!participant) return { success: false, error: "UNAUTHORIZED" };
+      if (!Object.hasOwn(room.participants, participantId))
+        return {
+          success: false,
+          error: "UNAUTHORIZED",
+          missingParticipant: true,
+        };
+      if (
+        payload?.nonce &&
+        room.processedCommandNonces?.includes(payload.nonce)
+      )
+        return { success: false, error: "DUPLICATE" };
       if (
         !permissions.getParticipantPermissions(room, participantId)
           .canControlPlayback
@@ -154,7 +141,7 @@ export async function executeFastMutation(
         return { success: false, error: "UNAUTHORIZED" };
       }
 
-      const result = (await (redisClient as any).eval(
+      const result = await redisClient.eval(
         LUA_FAST_MUTATION,
         1,
         "room_state:" + roomId,
@@ -164,11 +151,15 @@ export async function executeFastMutation(
         Date.now().toString(),
         room.leaderId ?? "",
         participant.role,
-      )) as string;
+        reply,
+      );
 
       if (typeof result === "string") {
         if (result.startsWith("{")) {
-          return { success: true, state: normalizeRoomState(JSON.parse(result)) };
+          return {
+            success: true,
+            state: normalizeRoomState(JSON.parse(result)),
+          };
         }
         if (result === "VERSION_CONFLICT") {
           await waitForAuthorizationRetry(attempt);
@@ -179,7 +170,7 @@ export async function executeFastMutation(
       return { success: false, error: "UNKNOWN_ERROR" };
     }
     return { success: false, error: "VERSION_CONFLICT" };
-  } catch (e: any) {
+  } catch (e) {
     console.error("Fast Mutation Lua Error:", e);
     return { success: false, error: "LUA_ERROR" };
   }

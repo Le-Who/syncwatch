@@ -7,7 +7,7 @@ export interface RoomEventEnvelope {
   event: RoomEvent;
 }
 
-export interface RoomEventPublisher {
+interface RoomEventPublisher {
   publish(channel: string, message: string): Promise<unknown> | unknown;
 }
 

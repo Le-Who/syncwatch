@@ -13,6 +13,7 @@
     "lint": "node scripts/check-comments.mjs && eslint .",
     "lint:comments": "node scripts/check-comments.mjs",
     "test": "vitest run",
+    "test:delivery": "node scripts/check-delivery.mjs",
     "typecheck": "tsc --noEmit",
     "clean": "node scripts/clean.mjs",
     "format": "prettier --write .",

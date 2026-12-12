@@ -28,7 +28,9 @@ export default function RoomPage() {
   const params = useParams();
   const roomId = params.id as string;
   const {
-    room,
+    roomName,
+    participants,
+    joinError,
     isSleeping,
     nickname,
     setNickname,
@@ -39,7 +41,9 @@ export default function RoomPage() {
     participantId,
   } = useStore(
     useShallow((s) => ({
-      room: s.room,
+      roomName: s.room?.name,
+      participants: s.room?.participants,
+      joinError: s.joinError,
       isSleeping: s.isSleeping,
       nickname: s.nickname,
       setNickname: s.setNickname,
@@ -63,7 +67,7 @@ export default function RoomPage() {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isEditingRoomName, setIsEditingRoomName] = useState(false);
   const [editRoomName, setEditRoomName] = useState("");
-  const { theaterMode } = useSettingsStore();
+  const theaterMode = useSettingsStore((s) => s.theaterMode);
 
   useEffect(() => {
     init();
@@ -109,19 +113,19 @@ export default function RoomPage() {
     }
   };
 
-  const participant = room?.participants[participantId!];
+  const participant = participants?.[participantId!];
   const canEditRoom =
     participant?.role === "owner" || participant?.role === "moderator";
 
   const handleRoomNameSubmit = () => {
-    if (editRoomName.trim() && editRoomName !== room?.name && canEditRoom) {
+    if (editRoomName.trim() && editRoomName !== roomName && canEditRoom) {
       sendCommand("update_room_name", { name: editRoomName.trim() });
     }
     setIsEditingRoomName(false);
     requestAnimationFrame(() => renameButtonRef.current?.focus());
   };
 
-  if (isJoining) {
+  if (isJoining || joinError) {
     return (
       <main className="font-theme selection:bg-theme-accent selection:text-theme-bg relative flex min-h-screen items-center justify-center overflow-hidden bg-transparent p-4">
         <motion.div
@@ -152,6 +156,11 @@ export default function RoomPage() {
           </div>
 
           <form onSubmit={handleJoin} className="space-y-6">
+            {joinError && (
+              <p role="alert" className="text-theme-danger text-sm">
+                {joinError}
+              </p>
+            )}
             <div className="relative">
               <input
                 type="text"
@@ -180,7 +189,7 @@ export default function RoomPage() {
     );
   }
 
-  if (!room) {
+  if (!participants || roomName === undefined) {
     return (
       <main className="font-theme relative flex min-h-screen items-center justify-center bg-transparent">
         <div className="theme-panel relative z-10 flex flex-col items-center space-y-8 p-10">
@@ -244,13 +253,13 @@ export default function RoomPage() {
                     }`}
                     onClick={() => {
                       if (canEditRoom) {
-                        setEditRoomName(room.name);
+                        setEditRoomName(roomName);
                         setIsEditingRoomName(true);
                       }
                     }}
                     title={canEditRoom ? "Click to rename room" : ""}
                   >
-                    {room.name}
+                    {roomName}
                   </button>
                 </h2>
               )}
@@ -360,7 +369,7 @@ export default function RoomPage() {
                   }`}
                 >
                   <Users className="h-4 w-4" />
-                  <span>People ({Object.keys(room.participants).length})</span>
+                  <span>People ({Object.keys(participants).length})</span>
                 </button>
               </div>
 

@@ -37,6 +37,7 @@ let connectionAttempt = 0;
 
 interface AppState {
   room: RoomState | null;
+  joinError: string | null;
   serverClockOffset: number;
   isConnected: boolean;
   isSleeping: boolean;
@@ -68,11 +69,11 @@ function assertNever(value: never): never {
   throw new Error(`Unhandled room event: ${JSON.stringify(value)}`);
 }
 
-function handleConnected() {
+function handleConnected(transport?: { joining: boolean }) {
   if (useStore.getState().isConnected) return;
   useStore.setState({ isConnected: true });
   const state = useStore.getState();
-  if (state.room && state.participantId) {
+  if (!transport?.joining && state.room && state.participantId) {
     roomSocketService.joinRoom(
       state.room.id,
       state.room.participants[state.participantId]?.nickname || "User",
@@ -322,11 +323,16 @@ function handleRoomEvent(event: RoomEvent) {
 function handleSocketError(error: any) {
   const state = useStore.getState();
   const message = error.message || "An error occurred";
-  if (state.commandError === message) return;
   if (message === "VERSION_CONFLICT") {
     state.triggerOccRollback();
     return;
   }
+  if (!state.room) {
+    state.disconnect();
+    useStore.setState({ joinError: message });
+    return;
+  }
+  if (state.commandError === message) return;
 
   if (
     !message.includes("Too many") &&
@@ -350,6 +356,7 @@ function handleSocketError(error: any) {
 
 export const useStore = create<AppState>((set, get) => ({
   room: null,
+  joinError: null,
   serverClockOffset: 0,
   isConnected: false,
   isSleeping: false,
@@ -491,7 +498,7 @@ export const useStore = create<AppState>((set, get) => ({
   },
   connect: async (roomId: string, nickname: string) => {
     const attempt = ++connectionAttempt;
-    set({ isSleeping: false });
+    set({ isSleeping: false, joinError: null });
     let pId = get().participantId;
     if (!pId && typeof window !== "undefined") {
       pId = localStorage.getItem("participantId") || crypto.randomUUID();
@@ -542,6 +549,7 @@ export const useStore = create<AppState>((set, get) => ({
       isConnected: false,
       isSleeping: false,
       room: null,
+      joinError: null,
       fullRoomSequence: undefined,
       pendingPlayback: undefined,
     });

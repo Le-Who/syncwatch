@@ -10,11 +10,6 @@ function clearAll() {
 }
 
 const mockRedis = {
-  flushall: async () => {
-    clearAll();
-    return "OK";
-  },
-
   get: async (key: string) => store.get(key) ?? null,
 
   set: async (key: string, value: string, ...args: any[]) => {
@@ -152,7 +147,10 @@ const mockRedis = {
         return 1;
       }
       const decoded = JSON.parse(existing);
-      if (decoded.version === expectedVersion) {
+      if (
+        decoded.version === expectedVersion &&
+        (decoded.generation || "legacy") === args[3]
+      ) {
         store.set(key, newState);
         return 1;
       }
@@ -177,8 +175,7 @@ const mockRedis = {
 
       if (
         typeof payload.nonce === "string" &&
-        (room.playback.lastActionNonce === payload.nonce ||
-          room.processedCommandNonces?.includes(payload.nonce))
+        room.processedCommandNonces?.includes(payload.nonce)
       ) {
         return "DUPLICATE";
       }
@@ -239,7 +236,7 @@ const mockRedis = {
         const newRate = payload.rate;
         if (typeof newRate === "number" && newRate >= 0.25 && newRate <= 4.0) {
           if (room.playback.status === "playing") {
-            const elapsed = (now - room.playback.baseTimestamp) / 1000;
+            const elapsed = Math.max(0, now - room.playback.baseTimestamp) / 1000;
             room.playback.basePosition += elapsed * room.playback.rate;
             room.playback.baseTimestamp = now;
           }

@@ -33,18 +33,22 @@ describe("same NAT admission with the real local limiter", () => {
         from: () => ({
           select: () => ({
             eq: () => ({
-              maybeSingle: async () => ({
-                data: {
-                  state: {
-                    name: "Hydrated",
-                    participantRoles: [
-                      { id: "owner", role: "owner", joinedAt: 0 },
-                    ],
-                    playlist: [],
-                    version: 1,
-                    sequence: 1,
+              abortSignal: async () => ({
+                status: 200,
+                count: 1,
+                data: [
+                  {
+                    state: {
+                      name: "Hydrated",
+                      participantRoles: [
+                        { id: "owner", role: "owner", joinedAt: 0 },
+                      ],
+                      playlist: [],
+                      version: 1,
+                      sequence: 1,
+                    },
                   },
-                },
+                ],
               }),
             }),
           }),

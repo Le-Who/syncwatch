@@ -3,6 +3,16 @@ import { getParticipantPermissions } from "../lib/permissions";
 import { roomWithParticipants } from "./helpers/room-fixtures";
 
 describe("participant permissions", () => {
+  it("does not give inherited object properties membership or leadership", () => {
+    const room = roomWithParticipants(2);
+    expect(getParticipantPermissions(room, "constructor")).toMatchObject({
+      canAddPlaylist: false,
+      canControlPlayback: false,
+    });
+    room.leaderId = "__proto__";
+    expect(getParticipantPermissions(room, "p1").canControlPlayback).toBe(true);
+  });
+
   for (const participantCount of [1, 3, 5, 25]) {
     it(`keeps leaderless playback open for ${participantCount} participants`, () => {
       const room = roomWithParticipants(participantCount, { leaderId: null });

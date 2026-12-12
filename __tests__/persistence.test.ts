@@ -60,23 +60,26 @@ describe("Redis Rate Limit & Persistence Fallbacks", () => {
       from: () => ({
         select: () => ({
           eq: () => ({
-            maybeSingle: async () => ({
-              data: {
-                state: {
-                  name: "Legacy Database Room",
-                  settings: { autoplayNext: true, looping: false },
-                  playlist: [],
-                  playback: {
-                    status: "buffering",
-                    basePosition: 6,
-                    baseTimestamp: 1,
-                    rate: 1,
-                    updatedBy: "legacy",
+            abortSignal: async () => ({
+              status: 200,
+              count: 1,
+              data: [
+                {
+                  state: {
+                    name: "Legacy Database Room",
+                    settings: { autoplayNext: true, looping: false },
+                    playlist: [],
+                    playback: {
+                      status: "buffering",
+                      basePosition: 6,
+                      baseTimestamp: 1,
+                      rate: 1,
+                      updatedBy: "legacy",
+                    },
+                    version: 1,
                   },
-                  version: 1,
                 },
-              },
-              error: null,
+              ],
             }),
           }),
         }),

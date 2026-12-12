@@ -1,37 +1,35 @@
 import { NextResponse } from "next/server";
-import yts from "yt-search";
+import { runYoutubeWorker } from "@/lib/youtube-worker";
 import { z } from "zod";
 import { checkRedisRateLimit } from "@/lib/redis-rate-limit";
 import { getAppRouteClientIp } from "@/lib/rate-limit";
 
-const ytPlaylistQuerySchema = z.string().min(1);
-
 const ytPlaylistVideoSchema = z.object({
   title: z.string(),
-  videoId: z.string(),
+  videoId: z.string().trim().min(1),
   duration: z
     .object({ seconds: z.number().int().nonnegative().catch(0) })
     .catch({ seconds: 0 }),
   thumbnail: z.string().url().catch(""),
 });
 
-const ytPlaylistResponseSchema = z.object({
-  title: z.string().catch("Unknown Playlist"),
-  videos: z.array(ytPlaylistVideoSchema).catch([]),
-});
-
-type PlaylistVideo = {
-  title: string;
-  videoId: string;
-  duration: { seconds: number };
-  thumbnail: string;
+type PlaylistVideo = z.infer<typeof ytPlaylistVideoSchema> & {
   author?: string;
 };
 
-type PlaylistResult = {
-  title: string;
-  videos: PlaylistVideo[];
-};
+const ytPlaylistResponseSchema = z.object({
+  title: z.string().catch("Unknown Playlist"),
+  videos: z.array(z.unknown()).transform((rows) => {
+    const videos = new Map<string, PlaylistVideo>();
+    for (const row of rows) {
+      const { data } = ytPlaylistVideoSchema.safeParse(row);
+      if (data && !videos.has(data.videoId)) videos.set(data.videoId, data);
+    }
+    return Array.from(videos.values());
+  }),
+});
+
+type PlaylistResult = z.infer<typeof ytPlaylistResponseSchema>;
 
 function textContent(value: any): string {
   if (!value) return "";
@@ -122,7 +120,7 @@ function playlistTitleFromHtml(html: string, data: any): string {
   return "Unknown Playlist";
 }
 
-function mapLockupVideo(lockup: any): PlaylistVideo | null {
+function mapLockupVideo(lockup: any, listId: string): PlaylistVideo | null {
   if (
     lockup?.contentType &&
     lockup.contentType !== "LOCKUP_CONTENT_TYPE_VIDEO"
@@ -133,6 +131,8 @@ function mapLockupVideo(lockup: any): PlaylistVideo | null {
   const watchEndpoint =
     lockup?.rendererContext?.commandContext?.onTap?.innertubeCommand
       ?.watchEndpoint;
+  if (watchEndpoint?.playlistId && watchEndpoint.playlistId !== listId)
+    return null;
   const videoId =
     (typeof lockup?.contentId === "string" && lockup.contentId) ||
     (typeof watchEndpoint?.videoId === "string" && watchEndpoint.videoId);
@@ -158,9 +158,14 @@ function mapLockupVideo(lockup: any): PlaylistVideo | null {
   };
 }
 
-function mapPlaylistVideoRenderer(renderer: any): PlaylistVideo | null {
+function mapPlaylistVideoRenderer(
+  renderer: any,
+  listId: string,
+): PlaylistVideo | null {
   const videoId = renderer?.videoId;
   if (typeof videoId !== "string" || !videoId) return null;
+  const playlistId = renderer.navigationEndpoint?.watchEndpoint?.playlistId;
+  if (playlistId && playlistId !== listId) return null;
   return {
     title: textContent(renderer.title) || "YouTube Video",
     videoId,
@@ -172,25 +177,10 @@ function mapPlaylistVideoRenderer(renderer: any): PlaylistVideo | null {
   };
 }
 
-function collectPlaylistVideos(node: any, videos: Map<string, PlaylistVideo>) {
-  if (!node || typeof node !== "object") return;
-
-  const lockupVideo = mapLockupVideo(node.lockupViewModel);
-  if (lockupVideo && !videos.has(lockupVideo.videoId)) {
-    videos.set(lockupVideo.videoId, lockupVideo);
-  }
-
-  const legacyVideo = mapPlaylistVideoRenderer(node.playlistVideoRenderer);
-  if (legacyVideo && !videos.has(legacyVideo.videoId)) {
-    videos.set(legacyVideo.videoId, legacyVideo);
-  }
-
-  for (const value of Object.values(node)) {
-    collectPlaylistVideos(value, videos);
-  }
-}
-
-export function parseYouTubePlaylistHtml(html: string): PlaylistResult {
+function parseYouTubePlaylistHtml(
+  html: string,
+  listId: string,
+): PlaylistResult {
   const jsonSource = extractJsonAfterMarker(html, "ytInitialData");
   if (!jsonSource) {
     throw new Error("ytInitialData missing");
@@ -198,32 +188,21 @@ export function parseYouTubePlaylistHtml(html: string): PlaylistResult {
 
   const data = JSON.parse(jsonSource);
   const videos = new Map<string, PlaylistVideo>();
-  collectPlaylistVideos(data, videos);
+  function collect(node: any) {
+    if (!node || typeof node !== "object") return;
+    if (node.lockupViewModel) add(mapLockupVideo(node.lockupViewModel, listId));
+    if (node.playlistVideoRenderer)
+      add(mapPlaylistVideoRenderer(node.playlistVideoRenderer, listId));
+    for (const value of Object.values(node)) collect(value);
+  }
+  function add(video: PlaylistVideo | null) {
+    if (video && !videos.has(video.videoId)) videos.set(video.videoId, video);
+  }
+  collect(data);
 
   return {
     title: playlistTitleFromHtml(html, data),
     videos: Array.from(videos.values()),
-  };
-}
-
-async function fetchPlaylistWithYtSearch(
-  listId: string,
-): Promise<PlaylistResult> {
-  const searchPromise = yts({ listId });
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    setTimeout(() => reject(new Error("Timeout")), 5000);
-  });
-
-  const r = await Promise.race([searchPromise, timeoutPromise]);
-  const parsedData = ytPlaylistResponseSchema.parse(r);
-  return {
-    title: parsedData.title,
-    videos: parsedData.videos.map((v) => ({
-      title: v.title,
-      videoId: v.videoId,
-      duration: { seconds: v.duration?.seconds ?? 0 },
-      thumbnail: v.thumbnail ?? "",
-    })),
   };
 }
 
@@ -245,15 +224,15 @@ async function fetchPlaylistWithHtmlFallback(
     throw new Error(`YouTube playlist HTML failed: ${response.status}`);
   }
 
-  return parseYouTubePlaylistHtml(await response.text());
+  return parseYouTubePlaylistHtml(await response.text(), listId);
 }
 
 function mapApiVideos(result: PlaylistResult) {
   return result.videos.map((v) => ({
     title: v.title,
     url: `https://www.youtube.com/watch?v=${v.videoId}`,
-    duration: v.duration?.seconds ?? 0,
-    thumbnail: v.thumbnail ?? "",
+    duration: v.duration.seconds,
+    thumbnail: v.thumbnail,
     author: v.author,
   }));
 }
@@ -268,23 +247,20 @@ export async function GET(request: Request) {
   if (!allowed) {
     return NextResponse.json({ error: "Too many requests" }, { status: 429 });
   }
-  const { searchParams } = new URL(request.url);
-  const rawListId = searchParams.get("listId");
-
-  const qResult = ytPlaylistQuerySchema.safeParse(rawListId);
-  if (!qResult.success) {
+  const listId = new URL(request.url).searchParams.get("listId");
+  if (!listId) {
     return NextResponse.json(
       { error: "listId missing or invalid" },
       { status: 400 },
     );
   }
 
-  const listId = qResult.data;
-
   try {
     let result: PlaylistResult;
     try {
-      result = await fetchPlaylistWithYtSearch(listId);
+      result = ytPlaylistResponseSchema.parse(
+        await runYoutubeWorker({ listId }),
+      );
     } catch (primaryError) {
       console.warn(
         "yt-search playlist failed, using HTML fallback:",

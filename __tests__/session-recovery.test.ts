@@ -25,6 +25,7 @@ const transport = vi.hoisted(() => {
   const sent: Array<{ event: string; data: any }> = [];
   return {
     connected: true,
+    active: true,
     sent,
     on(event: string, handler: (data?: any) => void) {
       const listeners = handlers.get(event) ?? new Set();
@@ -100,6 +101,7 @@ function authResponse(participantId = "p0") {
 beforeAll(() => useStore.getState().init());
 beforeEach(() => {
   vi.useFakeTimers();
+  transport.active = true;
   roomSocketService.disconnect();
   roomSocketService.commandQueue = [];
   roomSocketService.lastCommand = null;
@@ -263,13 +265,8 @@ it("keeps membership rejoin correlation when duplicate rejection pairs precede a
     sequence: 12,
     version: 12,
   };
-  expect(
-    await repository.compareAndSet(
-      originalRoom.id,
-      originalRoom.version,
-      replacement,
-    ),
-  ).toBe(true);
+  await repository.expire(originalRoom.id, 0);
+  expect(await repository.compareAndSet(originalRoom.id, 0, replacement)).toBe(true);
   finishJoin(replacement);
   expect(useStore.getState().room?.generation).toBe("replacement-lifetime");
   expect(useStore.getState().room?.sequence).toBe(12);
@@ -517,6 +514,82 @@ it.each([
     expect(await repository.get(upgradedRoom.id)).toEqual(upgradedRoom);
   },
 );
+
+it("recovers a lost first join reply with a fresh request on each transport", async () => {
+  const room = useStore.getState().room!;
+  useStore.getState().disconnect();
+  await useStore.getState().connect(room.id, "Alice");
+  const ids = new Set<string>();
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    transport.receive("connect");
+    const joins = transport.sent.filter(({ event }) => event === "join_room");
+    expect(joins).toHaveLength(attempt);
+    const join = joins.at(-1)!.data;
+    expect(join).toMatchObject({
+      roomId: room.id,
+      nickname: "Alice",
+      participantId: "p0",
+    });
+    ids.add(join.snapshotRequestId);
+    if (attempt < 3) transport.receive("disconnect");
+  }
+  expect(ids.size).toBe(3);
+  transport.receive("room_state", {
+    room: { ...room, name: "Earlier attempt" },
+    serverTime: Date.now(),
+    snapshotRequestId: [...ids][0],
+  });
+  expect(useStore.getState().room).toBeNull();
+  finishJoin(room);
+  expect(useStore.getState().room).toEqual(room);
+  expect(fetch).toHaveBeenCalledOnce();
+});
+
+it("sends one join with the requested nickname on wake", async () => {
+  const room = useStore.getState().room!;
+  useStore.getState().suspendConnection();
+  await useStore.getState().connect(room.id, "Alice");
+  transport.receive("connect");
+  const joins = transport.sent.filter(({ event }) => event === "join_room");
+  expect(joins).toHaveLength(1);
+  expect(joins[0].data.nickname).toBe("Alice");
+  finishJoin();
+});
+
+it("does not buffer an offline join that can leak into a later room", async () => {
+  useStore.getState().disconnect();
+  vi.spyOn(transport, "connect").mockImplementation(() => {});
+  await useStore.getState().connect("old", "Old name");
+  transport.receive("connect_error", new Error("Polling interrupted"));
+  useStore.getState().disconnect();
+  await useStore.getState().connect("new", "New name");
+  transport.receive("connect");
+  const joins = transport.sent.filter(({ event }) => event === "join_room");
+  expect(joins.map(({ data }) => data.roomId)).toEqual(["new"]);
+});
+
+it("survives a transient connect error and permits retry after terminal socket rejection", async () => {
+  const room = useStore.getState().room!;
+  useStore.getState().disconnect();
+  vi.spyOn(transport, "connect").mockImplementation(() => {});
+  await useStore.getState().connect(room.id, "Alice");
+  transport.receive("connect_error", new Error("Polling interrupted"));
+  expect(useStore.getState().joinError).toBeFalsy();
+  transport.active = false;
+  transport.receive(
+    "connect_error",
+    new Error("Authentication requires a valid session."),
+  );
+  expect(useStore.getState().joinError).toBe(
+    "Authentication requires a valid session.",
+  );
+  transport.active = true;
+  await useStore.getState().connect(room.id, "Alice");
+  transport.receive("connect");
+  finishJoin(room);
+  expect(useStore.getState().joinError).toBeFalsy();
+  expect(useStore.getState().room).toEqual(room);
+});
 
 it("rejoins with its cookie without upgrading an ordinary reconnected session", () => {
   const room = useStore.getState().room!;

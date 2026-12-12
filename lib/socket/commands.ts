@@ -21,6 +21,7 @@ import { getRedisRoom, setRedisRoomCAS } from "../redis-actor";
 import { sanitizeRoom } from "../room-handler";
 import type { SocketContext } from "./context";
 import type { RoomEventBus } from "../room-event-bus";
+import { MAX_CONNECTION_IDS } from "../types";
 
 const MAX_COMMAND_BYTES = 50_000;
 const MAX_UPGRADE_RETRIES = 10;
@@ -159,6 +160,11 @@ async function handleSessionUpgrade(
       Date.now(),
       socket.id,
     );
+    if (
+      (next.participants[verifiedParticipantId].connectionIds?.length ?? 0) >
+      MAX_CONNECTION_IDS
+    )
+      return rejected(envelope.nonce, "RATE_LIMITED");
     if (!(await setRedisRoomCAS(roomId, next, room.version))) {
       await new Promise((resolve) =>
         setTimeout(resolve, 10 + Math.random() * 20),
@@ -232,6 +238,7 @@ export function handleCommandEvents(
       try {
         fallbackNonce = extractRequestNonce(rawCommand);
         const authenticatedParticipantId = socket.data.participantId;
+        const { currentRoomId, currentParticipantId } = context;
         if (typeof authenticatedParticipantId !== "string") {
           emitAcknowledgement(
             socket,
@@ -293,7 +300,7 @@ export function handleCommandEvents(
           return;
         }
 
-        const envelope = parsed.data as RoomCommandEnvelope;
+        const envelope = parsed.data;
         let ack: CommandAcknowledgement;
         if (envelope.command.type === "upgrade_session") {
           if (context.sessionUpgradeInFlight || context.isJoiningRoom?.()) {
@@ -321,7 +328,10 @@ export function handleCommandEvents(
             context.sessionUpgradeInFlight = false;
           }
         } else {
-          ack = await commandService.execute(context, envelope);
+          ack = await commandService.executeValidated(
+            { currentRoomId, currentParticipantId },
+            envelope,
+          );
         }
         emitAcknowledgement(socket, ack, callback);
       } catch (error) {

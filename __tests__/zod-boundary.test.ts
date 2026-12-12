@@ -2,6 +2,43 @@ import { describe, it, expect } from "vitest";
 import { commandSchema } from "../lib/zod-schemas";
 
 describe("Websocket Zod Security Boundary", () => {
+  it.each([
+    { type: "add_item", payload: { url: "test", startPosition: 1e308 } },
+    {
+      type: "seek",
+      payload: { roomGeneration: "legacy", mediaRun: 0, position: 1e308 },
+    },
+    { type: "rewind", payload: { seconds: -1e308 } },
+  ])("rejects $type beyond the safe playback range", (command) => {
+    expect(commandSchema.safeParse(command).success).toBe(false);
+  });
+
+  it.each([
+    { type: "send_chat", payload: { message: "lost\0text" } },
+    { type: "update_nickname", payload: { nickname: "a\udfff" } },
+    { type: "update_room_name", payload: { name: "\ud800b" } },
+    { type: "add_item", payload: { url: "test", duration: 2_147_483_648 } },
+    {
+      type: "add_items",
+      payload: { items: [{ url: "first" }, { url: "second", title: "\0" }] },
+    },
+    {
+      type: "update_duration",
+      payload: { mediaId: crypto.randomUUID(), duration: 2_147_483_648 },
+    },
+  ])("rejects $type values that would break persistence", (command) => {
+    expect(commandSchema.safeParse(command).success).toBe(false);
+  });
+
+  it("accepts valid Unicode, fractional durations and the integer limit", () => {
+    const items = [
+      { url: "first", title: "🍿", duration: 2_147_483_647 },
+      { url: "second", duration: 42.5 },
+    ];
+    const command = { type: "add_items", payload: { items } };
+    expect(commandSchema.parse(command)).toEqual(command);
+  });
+
   it("TC-01: Should parse valid fast-path play command", () => {
     const validPlay = {
       type: "play",

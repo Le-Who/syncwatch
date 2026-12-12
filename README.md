@@ -13,26 +13,26 @@ The system is designed for low-latency synchronization with eventual durability.
 - **Frontend**: Next.js App Router, React 19, TailwindCSS v4, Zustand.
 - **Backend (Gateway)**: A custom Node.js `server.ts` process hosts both the Next.js handler and Socket.IO.
 - **Data Stores**:
-  - _Redis_: The primary source of truth for high-frequency state. Used for Pub/Sub broadcasting, atomic server-ordered state mutations (via Lua scripts), distributed locking, and shared rate limits. When Redis is unavailable, SyncWatch uses bounded process-local rate limits and in-memory room state; that mode is suitable for development or degraded single-process operation, not consistent multi-instance enforcement.
+  - _Redis_ holds live room state and provides Pub/Sub, atomic Lua mutations, worker locks and shared rate limits. Without a configured Redis client, a single process can use bounded local limits and in-memory room state. Multiple processes in that mode have separate rooms and limits.
   - _Supabase (PostgreSQL)_: Long-term durable storage of room configurations, playlists, and state snapshots.
 
 ### Synchronization Subsystem (The "Fast Path")
 
-Playback mutations (`play`, `pause`, `seek`) are highly sensitive to latency. These commands bypass normal queues and hit Redis directly using a **Lua Script (`lib/redis-lua.ts`)**. The script atomically validates current server-side permissions and applies each accepted command in server arrival order. Playback therefore follows server-ordered last-writer-wins semantics; command nonces make retries idempotent without trusting a client-supplied room version.
+With Redis configured, `play`, `pause` and `seek` use the Lua script in `lib/redis-lua.ts`. The script checks the role and leader used for authorization and applies accepted commands in Redis execution order. The server checks the media run and room generation to reject delayed playback after a switch or restore. The room retains the latest 256 applied command nonces for deduplication. A nonce outside that history can be accepted again.
 
 ### Inline CAS Mutations (The "Slow Path" & Auto-Switching)
 
-Operations like `add_item`, `reorder_playlist`, and `video_ended` are handled by pure mutation functions in `lib/room-logic.ts`, applied through the repository's serialized CAS (Compare-And-Swap) transaction in `lib/room-command-service.ts`.
+Operations like `add_item`, `reorder_playlist`, and `video_ended` are handled by mutation functions in `lib/room-logic.ts`, applied through the repository's serialized CAS (Compare-And-Swap) transaction in `lib/room-command-service.ts`.
 
-- **Unified Concurrency Model**: Fast commands are atomically ordered in Lua, while slow commands use a serialized CAS transaction that reloads permissions and room state after conflicts. Both paths remain server-authoritative and preserve every accepted command without requiring a client version.
-- **Database Synchronization**: State changes are applied to Redis first, then queued in a write-behind buffer (`lib/db-sync.ts`) to be flushed to Supabase. This shields the database from real-time websocket spam.
-- **Auto-Switching**: When a provider (YouTube, Twitch, Vimeo) finishes playing the active media, `Player.tsx` immediately emits a `video_ended` command. The server processes this inline: if the room has `autoplayNext` enabled, it automatically advances to the next track in the playlist. If not, it pauses on the final frame. Loop logic (`looping` setting) is equally handled server-side.
+- **Concurrency.** Slow commands mutate one detached snapshot per attempt and recheck membership, permissions, nonces and queue constraints after every conflict. CAS compares both version and cache generation. Without Redis, playback waits its turn with playlist edits and updates the cached timeline synchronously. Both backends return a compact playback result to the command service.
+- **Database synchronization.** After a mutation, `lib/db-sync.ts` queues the room for persistence in Supabase. The worker can combine multiple changes into one write.
+- **Automatic advancement.** When the server accepts `video_ended` with autoplay enabled, it advances if a successor exists. Otherwise playback ends at the ordinary item's duration. Temporary items are removed on completion. The server and Up Next preview use `lib/queue.ts` to select eligible items. A valid pin wins. With multiple shuffle choices the player shows “Shuffled video” until the server chooses.
 
 ### PlaybackIntentManager & Media Transitions
 
 Because Native HTML5, YouTube iframe, and Twitch embed players fire lifecycle events asynchronously, the `PlaybackIntentManager` masks spurious native events from reaching the server.
 
-- **Nonce-Based ACK Pipeline**: When the client emits a command (play/pause/seek), it records the command's nonce and blocks native player echoes until the server returns a compact `playback_updated` carrying the matching `lastActionNonce`. This deterministic approach replaces fragile wall-clock timers and works correctly at any network latency. A 3-second safety-net timeout covers lost packets.
+- **Playback acknowledgements.** When the client emits play, pause or seek, it records the command nonce to suppress native player echoes. A matching `lastActionNonce` in `playback_updated` clears that guard. A newer canonical state can supersede it, and the guard expires after three seconds.
 - **Media Transitions**: When `currentMediaId` changes during auto-advancement, native iframes often fire a `pause` event during load. The intent manager employs a state-based media transition guard with an active 8-second auto-expiry timeout, ensuring stale guards never permanently block events even if `onReady` fails to fire.
 - **User Scrubber Intent**: Dragging the seeker bar suppresses buffer/pause events protecting against "rubber-banding" server correction locks.
 - **Selective Event Passthrough**: The `ignoreEventsFor` method accepts a `passThroughUserActions` flag, allowing deliberate user play/pause clicks to bypass post-seek ignore windows while still filtering programmatic events.
@@ -56,9 +56,9 @@ The drift correction system (`lib/drift-math.ts`) uses hysteresis to prevent aud
 
 1. **Client Action**: User pauses the video. Client creates a unique nonce, optimistically updates local Zustand state, and emits a `pause` websocket command.
 2. **Server Ingress**: `commands.ts` intercepts the event, validates it via Zod, and checks Redis rate limits.
-3. **Atomic State Mutation**: The server executes `LUA_FAST_MUTATION` in Redis. The script revalidates the current permission snapshot and atomically applies accepted playback commands in server arrival order; no client room version decides the winner.
+3. **Atomic state mutation.** The server executes `LUA_FAST_MUTATION` in Redis. The script revalidates the permission snapshot and atomically applies accepted playback commands in Redis execution order.
 4. **Broadcast**: The successful mutation is broadcast via Redis Pub/Sub to all connected clients across all horizontally scaled gateway nodes.
-5. **Reconciliation**: Clients receive the compact playback update. A matching nonce acknowledges the local intent; a different newer sequence reconciles the player to the server-authoritative timeline.
+5. **Reconciliation.** Clients receive the compact playback update. A matching nonce acknowledges local intent. The client keeps the newest pending update for a different media run until a matching full snapshot arrives or a newer update supersedes it. If two full snapshots have the same sequence, the higher room version wins.
 6. **Persistence**: The `db-sync` worker wakes up periodically and upserts the new room state from Redis into Postgres.
 
 ## Setup & Execution
@@ -67,7 +67,7 @@ The drift correction system (`lib/drift-math.ts`) uses hysteresis to prevent aud
 
 - Node.js 24+
 - Redis (Local or Upstash; optional for local/degraded single-process operation)
-- Supabase instance
+- A Supabase instance with the repository migrations applied for durable storage. Without credentials the server runs in ephemeral mode.
 
 ### Running the System
 
@@ -87,8 +87,8 @@ pnpm start
 
 | Variable                    | Required   | Description                                                                                                                     |
 | --------------------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `NEXT_PUBLIC_SUPABASE_URL`  | Yes        | URL of the Supabase instance.                                                                                                   |
-| `SUPABASE_SERVICE_ROLE_KEY` | Yes        | Admin key for server components to bypass RLS.                                                                                  |
+| `NEXT_PUBLIC_SUPABASE_URL`  | Persistence | URL of the Supabase instance.                                                                                                   |
+| `SUPABASE_SERVICE_ROLE_KEY` | Persistence | Admin key for server components to bypass RLS.                                                                                  |
 | `JWT_SECRET`                | Production | Cryptographic secret for signing session JWTs; startup fails in production when absent.                                         |
 | `ALLOW_LEGACY_SOCKET_TOKEN` | No         | Temporarily enables browser-readable session tokens and signed legacy Socket.IO authentication during a rolling migration. |
 | `NEXT_PUBLIC_APP_URL`       | Production | Canonical HTTP(S) origin used for Socket.IO CORS/origin enforcement and YouTube origin.                                         |
@@ -99,19 +99,22 @@ pnpm start
 ## Operational Notes & Limitations
 
 - **Stateful hosting required**. SyncWatch uses Socket.IO long-polling to open a room connection and upgrades to WebSocket when available. A proxy must preserve the public `Host` matching `NEXT_PUBLIC_APP_URL` and forward WebSocket upgrades. When multiple gateways are deployed, configure session affinity on `/socket.io/` so all polling requests for an Engine.IO session reach the same gateway. Redis shares room state and events across gateways.
-- **Graceful Shutdown**: The service captures `SIGTERM` and `SIGINT` to definitively flush the Redis write-behind queue memory buffer to Postgres before dying. Do not kill processes with `SIGKILL` or recent playlist changes may be lost.
-- **Provider API Quotas**: The system uses a headless worker script to scrape YouTube if the `YOUTUBE_API_KEY` quota exhausts. However, Twitch metadata entirely lacks an oEmbed fallback and relies on raw HTML parsing, which is brittle.
+- **Durability**. A single worker per process checks the queue every ten seconds. Redis marks become eligible after five seconds. Further changes advance the pending score without restarting the full wait. A cache read failure moves the unchanged mark behind older eligible work. Database reads and writes receive an abort signal after eight seconds. A restore requires a successful PostgREST lookup with an exact row count. Preserve the `Content-Range` response header through any proxy. A failed or ambiguous read lets the user retry without creating a blank room. A failed write can be deferred for a minute. SIGTERM and SIGINT wait for the active batch and attempt a final flush. Keep the cache available until writes finish. A crash, eviction, a failed local flush or a lost dirty mark can still lose recent changes.
+- **Room connections**. The client retries an unanswered join on reconnect with a fresh request ID. Each participant can have up to 32 connections per room. Close a tab before opening another at the limit. A rejoin on an existing connection needs no extra slot.
+- **Media and text limits**. Playback positions and relative offsets must fit the JavaScript safe integer range. Fractional seconds are allowed. The database accepts durations through 2,147,483,647 seconds. Stored text must be well-formed Unicode without NUL. The browser validates a whole batch before fetching metadata. A playlist import keeps the first valid occurrence of each video ID.
+- **YouTube providers**. Search prefers the Google API when configured. Search fallback and playlist lookup run `yt-search` in a worker with a five-second deadline. A playlist scraper failure starts a separate HTML fetch with a six-second deadline. Changes to provider HTML and API quotas can affect results.
 - **Browser Autoplay Policies**: Modern browsers aggressively block autoplay without user interaction. SyncWatch forces a "Initialize Stream Sync" confirmation click before mounting `react-player`.
 - **Twitch Native Seek Quirks**: Twitch can emit asynchronous `PAUSE` events after timeline changes. SyncWatch uses the `PlaybackIntentManager` to recognize recent programmatic seeks and commands and filter these phantom pauses before they affect shared playback.
 - **Session and origin boundary**. The app receives a random server-issued identity and a 30-day HttpOnly, `SameSite=Lax` cookie. Socket.IO uses the cookie for normal joins and reconnects. An explicit live recovery requests a 30-second, room-specific proof for the existing connection. In production the gateway checks the canonical origin and admits an originless polling GET only with same-origin browser metadata and the configured public host. Deploy TLS at the proxy and enable `TRUST_PROXY` only when that proxy sanitizes forwarding headers.
 - **Legacy session migration**. Set `ALLOW_LEGACY_SOCKET_TOKEN=true` on all gateways while old browser bundles or supported cookie-less clients still need the legacy signed-token protocol. Cookie-less clients must continue to send the configured canonical origin. After those clients migrate, unset the flag across all gateways to keep new session credentials in HttpOnly cookies and require a scoped proof for live upgrades.
-- **Rate-limit behavior**: Auth/session is limited to 10 requests per 60 seconds, metadata/search to 20 per 60 seconds, playlists to 10 per 60 seconds, room joins to 50 per 60 seconds, and commands to 60 per 10 seconds. Rejected commands receive a nonce-correlated `RATE_LIMITED` acknowledgement and are not retried or snapshot-refreshed automatically.
+- **Rate limits**. Per minute, each IP can create 1,000 sessions, request 20 metadata lookups and 20 searches, fetch 10 playlists, and join rooms 1,000 times. Reusing a valid session cookie skips the new-session charge. Each participant gets 50 joins per minute and 60 commands per ten seconds. Rejected commands receive a nonce-correlated `RATE_LIMITED` acknowledgement. Redis uses sliding windows and the process-local fallback uses fixed windows.
 - **Dependency boundary**: YouTube fallback searches execute in a worker with a timeout to contain failed or slow scraping. That boundary limits one request's work but is not a blanket security guarantee; keep `yt-search` and its dependency tree under audit and prefer the YouTube API key path for production traffic.
 
 ## Testing Strategy
 
 - **Unit and integration tests (`pnpm test`)**: Vitest runs deterministic tests including fast-path command logic with a Redis test double. Suites that need disposable services skip by default.
-- **E2E (`npx playwright test`)**: Tests full multi-browser web-socket synchronization workflows.
+- **Delivery order**. Run `pnpm test:delivery` on Node 24 to enumerate 129,444 delivery orders of one to five room changes. Run `pnpm test:delivery --presence` for the 390,805 orders that also allow membership snapshots at the same playback sequence. See the [original analysis](docs/audits/2026-12-12-runtime.md) and [follow-up measurements and proofs](docs/audits/2026-12-12-follow-up.md).
+- **Browser acceptance**. Follow [e2e/README.md](e2e/README.md) for independent browser sessions, transport recovery and synchronized playback.
 
 The production Lua suite runs compare-and-swap, permission races and playback
 commands against a disposable Redis database. Set `SYNCWATCH_TEST_REDIS_URL`
@@ -121,10 +124,11 @@ to opt in.
 pnpm exec cross-env SYNCWATCH_TEST_REDIS_URL=redis://127.0.0.1:6379/15 vitest run __tests__/integration/fast-path-redis.test.ts
 ```
 
-Other Redis integration tests require `REDIS_URL`. The persistence queue suite also
-requires `SYNCWATCH_TEST_DB_SYNC_REDIS=1` and an empty, disposable Redis database:
-the real worker enumerates the pending queue. Its database RPC is a controlled
-test boundary; it does not write to Supabase.
+Set `REDIS_URL` to a separate disposable database for the concurrent writers
+in `__tests__/occ_thrashing.test.ts`. Without it that suite installs a test
+double. The persistence queue suite also requires
+`SYNCWATCH_TEST_DB_SYNC_REDIS=1` and an empty database because the real worker
+enumerates the pending queue. The test replaces the database RPC locally.
 
 ```bash
 pnpm exec cross-env REDIS_URL=redis://127.0.0.1:6379/15 SYNCWATCH_TEST_DB_SYNC_REDIS=1 vitest run __tests__/integration/db-sync-redis.test.ts

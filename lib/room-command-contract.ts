@@ -1,9 +1,9 @@
 import { z } from "zod";
-import { commandSchema } from "./zod-schemas";
+import { commandSchema, roomIdSchema } from "./zod-schemas";
 import { commandNonceSchema } from "./command-nonce";
 
 export const roomCommandEnvelopeSchema = z.object({
-  roomId: z.string().min(1).max(128),
+  roomId: roomIdSchema,
   nonce: commandNonceSchema,
   clientSequence: z.number().int().nonnegative(),
   command: commandSchema,

@@ -1,4 +1,4 @@
-
+import { queueAfterCurrent } from "./queue";
 import { randomUUID } from "crypto";
 import { PlaylistItem, RoomState } from "./types";
 import { getParticipantPermissions } from "./permissions";
@@ -13,16 +13,11 @@ export const FAST_COMMAND_TYPES = [
 ] as const;
 
 export type FastCommandType = (typeof FAST_COMMAND_TYPES)[number];
-export type FastCommandResult =
-  | "changed"
-  | "unchanged"
-  | "unauthorized"
-  | "invalid";
+type FastCommandResult = "changed" | "unchanged" | "unauthorized" | "invalid";
 
 export function isFastCommand(type: string): type is FastCommandType {
   return (FAST_COMMAND_TYPES as readonly string[]).includes(type);
 }
-
 
 function clampStart(item: {
   lastPosition?: number;
@@ -39,20 +34,13 @@ function clampStart(item: {
 
 function snapshotActiveItemPosition(room: RoomState): void {
   const activeItem = room.playlist.find((i) => i.id === room.currentMediaId);
-  if (activeItem) {
-    const elapsed =
-      room.playback.status === "playing"
-        ? (Date.now() - room.playback.baseTimestamp) / 1000
-        : 0;
-    activeItem.lastPosition =
-      room.playback.basePosition + elapsed * room.playback.rate;
-  }
+  if (activeItem) activeItem.lastPosition = currentPlaybackPosition(room);
 }
 
 function currentPlaybackPosition(room: RoomState): number {
   const elapsed =
     room.playback.status === "playing"
-      ? (Date.now() - room.playback.baseTimestamp) / 1000
+      ? Math.max(0, Date.now() - room.playback.baseTimestamp) / 1000
       : 0;
   return room.playback.basePosition + elapsed * room.playback.rate;
 }
@@ -67,79 +55,38 @@ export function applyFastCommand(
 ): FastCommandResult {
   if (!isFastCommand(type)) return "invalid";
 
-  const participant = room.participants[participantId];
-  if (!participant) return "unauthorized";
-
-  const { canControlPlayback } = getParticipantPermissions(room, participantId);
-  if (!canControlPlayback) return "unauthorized";
-
+  if (!getParticipantPermissions(room, participantId).canControlPlayback)
+    return "unauthorized";
   if (type === "buffering") return "unchanged";
 
-  if (type === "play" || type === "seek") {
-    if (typeof payload?.position !== "number" || payload.position < 0) {
-      return "invalid";
-    }
-
-    if (
-      type === "play" &&
-      room.playback.status === "playing" &&
-      !payload.forceSeek
-    ) {
-      return "unchanged";
-    }
-
-    if (type === "play") room.playback.status = "playing";
-    room.playback.basePosition = payload.position;
-    room.playback.baseTimestamp = now;
-    room.playback.updatedBy = participantNickname;
-    if (payload.nonce) room.playback.lastActionNonce = payload.nonce;
-    return "changed";
-  }
-
-  if (type === "pause") {
-    if (typeof payload?.position !== "number" || payload.position < 0) {
-      return "invalid";
-    }
-    if (room.playback.status === "paused") return "unchanged";
-
-    room.playback.status = "paused";
-    room.playback.basePosition = payload.position;
-    room.playback.baseTimestamp = now;
-    room.playback.updatedBy = participantNickname;
-    if (payload.nonce) room.playback.lastActionNonce = payload.nonce;
-    return "changed";
-  }
-
+  const playback = room.playback;
   if (type === "update_rate") {
-    const newRate = payload?.rate;
-    if (typeof newRate !== "number" || newRate < 0.25 || newRate > 4.0) {
+    const rate = payload?.rate;
+    if (!Number.isFinite(rate) || rate < 0.25 || rate > 4) return "invalid";
+    if (playback.status === "playing") {
+      playback.basePosition +=
+        (Math.max(0, now - playback.baseTimestamp) / 1000) * playback.rate;
+      playback.baseTimestamp = now;
+    }
+    playback.rate = rate;
+  } else {
+    if (!Number.isFinite(payload?.position) || payload.position < 0)
       return "invalid";
+    if (type === "play") {
+      if (playback.status === "playing" && !payload.forceSeek)
+        return "unchanged";
+      playback.status = "playing";
+    } else if (type === "pause") {
+      if (playback.status === "paused") return "unchanged";
+      playback.status = "paused";
     }
-
-    if (room.playback.status === "playing") {
-      const elapsedSeconds = (now - room.playback.baseTimestamp) / 1000;
-      room.playback.basePosition += elapsedSeconds * room.playback.rate;
-      room.playback.baseTimestamp = now;
-    }
-    room.playback.rate = newRate;
-    room.playback.updatedBy = participantNickname;
-    if (payload.nonce) room.playback.lastActionNonce = payload.nonce;
-    return "changed";
+    playback.basePosition = payload.position;
+    playback.baseTimestamp = now;
   }
-
-  if (type === "sync_correction") {
-    if (typeof payload?.position !== "number" || payload.position < 0) {
-      return "invalid";
-    }
-
-    room.playback.basePosition = payload.position;
-    room.playback.baseTimestamp = now;
-    room.playback.updatedBy = participantId;
-    if (payload.nonce) room.playback.lastActionNonce = payload.nonce;
-    return "changed";
-  }
-
-  return "invalid";
+  playback.updatedBy =
+    type === "sync_correction" ? participantId : participantNickname;
+  if (payload.nonce) playback.lastActionNonce = payload.nonce;
+  return "changed";
 }
 
 function saveFlashback(room: RoomState): void {
@@ -184,145 +131,93 @@ function createPlaylistItem(
   };
 }
 
-function insertPlaylistItems(
-  room: RoomState,
-  items: PlaylistItem[],
-  insertMode?: string,
-): void {
-  const shouldInsertNext = insertMode === "next" && room.currentMediaId;
-  if (!shouldInsertNext) {
-    room.playlist.push(...items);
-    return;
-  }
-
-  const currentIndex = room.playlist.findIndex(
-    (i) => i.id === room.currentMediaId,
-  );
-  if (currentIndex === -1) {
-    room.playlist.push(...items);
-    return;
-  }
-  room.playlist.splice(currentIndex + 1, 0, ...items);
-}
-
-function setInitialMediaIfNeeded(
-  room: RoomState,
-  firstItem: PlaylistItem,
-): void {
-  if (room.currentMediaId) return;
-  room.currentMediaId = firstItem.id;
-  room.playback.basePosition = firstItem.startPosition || 0;
-  room.playback.baseTimestamp = Date.now();
-  room.playback.status =
-    room.playback.status === "playing" ? "playing" : "paused";
-  resetReadiness(room);
-}
-
-
 export function applyAddItem(
   room: RoomState,
   payload: any,
   participantId: string,
   participantNickname: string,
 ): boolean {
-  const { canAddPlaylist, canEditPlaylist } = getParticipantPermissions(
+  return applyAddItems(
     room,
-    participantId,
-  );
-  if (!canAddPlaylist || room.playlist.length >= 500) return false;
-
-  if (room.playlist.some((item) => item.url === payload.url)) return false;
-
-  const newItem = createPlaylistItem(
-    payload,
+    { items: [payload], insertMode: payload.insertMode },
     participantId,
     participantNickname,
+    "unknown",
   );
-  insertPlaylistItems(
-    room,
-    [newItem],
-    canEditPlaylist ? payload.insertMode : "end",
-  );
-  setInitialMediaIfNeeded(room, newItem);
-
-  return true;
 }
 
-export function applyAddItems(
+function applyAddItems(
   room: RoomState,
   payload: any,
   participantId: string,
   participantNickname: string,
+  defaultProvider = "youtube",
 ): boolean {
   const { canAddPlaylist, canEditPlaylist } = getParticipantPermissions(
     room,
     participantId,
   );
-  if (!canAddPlaylist || !Array.isArray(payload.items)) return false;
+  const items = payload.items;
+  if (
+    !canAddPlaylist ||
+    !Array.isArray(items) ||
+    !items.length ||
+    room.playlist.length + items.length > 500
+  )
+    return false;
 
-  const availableSlots = 500 - room.playlist.length;
-  if (availableSlots <= 0) return false;
-
-  const itemsToProcess = payload.items.slice(0, availableSlots);
-  const uniqueUrls = new Set<string>();
-  const existingUrls = new Set<string>();
-  for (const pi of room.playlist) {
-    if (typeof pi.url === "string") existingUrls.add(pi.url);
+  const urls = new Set(room.playlist.map((item) => item.url));
+  for (const { url } of items) {
+    if (typeof url !== "string" || !url.trim() || urls.has(url)) return false;
+    urls.add(url);
   }
 
-  const dedupedItems = [];
-  for (const item of itemsToProcess) {
-    if (typeof item.url !== "string" || !item.url.trim()) continue;
-    if (!uniqueUrls.has(item.url) && !existingUrls.has(item.url)) {
-      uniqueUrls.add(item.url);
-      dedupedItems.push(item);
-    }
-  }
-  if (dedupedItems.length === 0) return false;
-
-  const newItems = dedupedItems.map((item) =>
+  const added = items.map((item) =>
     createPlaylistItem(
-      { ...item, provider: item.provider || "youtube" },
+      { ...item, provider: item.provider || defaultProvider },
       participantId,
       participantNickname,
     ),
   );
-  insertPlaylistItems(
-    room,
-    newItems,
-    canEditPlaylist ? payload.insertMode : "end",
+  const currentIndex =
+    canEditPlaylist && payload.insertMode === "next"
+      ? room.playlist.findIndex((item) => item.id === room.currentMediaId)
+      : -1;
+  room.playlist.splice(
+    currentIndex < 0 ? room.playlist.length : currentIndex + 1,
+    0,
+    ...added,
   );
-  setInitialMediaIfNeeded(room, newItems[0]);
+
+  if (!room.currentMediaId) {
+    room.currentMediaId = added[0].id;
+    room.playback.basePosition = added[0].startPosition ?? 0;
+    room.playback.baseTimestamp = Date.now();
+    if (room.playback.status !== "playing") room.playback.status = "paused";
+    resetReadiness(room);
+  }
   return true;
 }
 
-export function applyRemoveItem(
+function applyRemoveItem(
   room: RoomState,
-  payload: any,
-  participantId: string,
-  participantNickname: string,
+  payload: { itemId: string },
 ): boolean {
-  const { canEditPlaylist } = getParticipantPermissions(room, participantId);
-  if (!canEditPlaylist) return false;
-
-  if (room.currentMediaId === payload.itemId) {
-    snapshotActiveItemPosition(room);
-  }
-
-  const initialLength = room.playlist.length;
-  room.playlist = room.playlist.filter((item) => item.id !== payload.itemId);
-  if (room.nextMediaId === payload.itemId) room.nextMediaId = null;
+  const index = room.playlist.findIndex((item) => item.id === payload.itemId);
+  if (index < 0) return false;
+  const [removed] = room.playlist.splice(index, 1);
+  delete room.flashbacks?.[removed.id];
+  if (room.nextMediaId === removed.id) room.nextMediaId = null;
   room.shufflePlayedIds = room.shufflePlayedIds?.filter(
-    (id) => id !== payload.itemId,
+    (id) => id !== removed.id,
   );
-  if (room.playlist.length >= initialLength) return false;
 
-  if (room.currentMediaId === payload.itemId) {
-    room.currentMediaId = room.playlist.length > 0 ? room.playlist[0].id : null;
+  if (room.currentMediaId === removed.id) {
+    const newHead = room.playlist[0];
+    room.currentMediaId = newHead?.id ?? null;
     if (room.nextMediaId === room.currentMediaId) room.nextMediaId = null;
-    room.playback.status =
-      room.playback.status === "playing" ? "playing" : "paused";
-    const newHead = room.currentMediaId ? room.playlist[0] : null;
+    if (!newHead || room.playback.status !== "playing")
+      room.playback.status = "paused";
     room.playback.basePosition = newHead ? clampStart(newHead) : 0;
     room.playback.baseTimestamp = Date.now();
     resetReadiness(room);
@@ -330,18 +225,13 @@ export function applyRemoveItem(
   return true;
 }
 
-export function applyReorderPlaylist(
-  room: RoomState,
-  payload: any,
-  participantId: string,
-): boolean {
-  const { canEditPlaylist } = getParticipantPermissions(room, participantId);
-  if (!canEditPlaylist || !Array.isArray(payload.playlist)) return false;
+function applyReorderPlaylist(room: RoomState, payload: any): boolean {
+  if (!Array.isArray(payload.playlist)) return false;
 
-  const itemMap = new Map<string, any>();
+  const itemMap = new Map<string, PlaylistItem>();
   for (const item of room.playlist) itemMap.set(item.id, item);
 
-  const reconciled = [];
+  const reconciled: PlaylistItem[] = [];
   for (const newItem of payload.playlist) {
     const item = itemMap.get(newItem.id);
     if (item) {
@@ -356,85 +246,58 @@ export function applyReorderPlaylist(
   return true;
 }
 
-export function applySetMedia(
+function applySetMedia(
   room: RoomState,
   payload: any,
-  participantId: string,
   participantNickname: string,
 ): boolean {
-  const { canEditPlaylist } = getParticipantPermissions(room, participantId);
-  if (
-    !canEditPlaylist ||
-    !room.playlist.some((item) => item.id === payload.itemId)
-  )
-    return false;
+  const targetItem = room.playlist.find((i) => i.id === payload.itemId);
+  if (!targetItem) return false;
 
   snapshotActiveItemPosition(room);
 
   room.currentMediaId = payload.itemId;
   if (room.nextMediaId === payload.itemId) room.nextMediaId = null;
   room.shufflePlayedIds = [payload.itemId];
-  const targetItem = room.playlist.find((i) => i.id === payload.itemId);
   room.playback.status =
     room.playback.status === "playing" ? "playing" : "paused";
-  room.playback.basePosition = targetItem ? clampStart(targetItem) : 0;
+  room.playback.basePosition = clampStart(targetItem);
   room.playback.baseTimestamp = Date.now();
   room.playback.updatedBy = participantNickname;
   resetReadiness(room);
   return true;
 }
 
-export function applyNext(
-  room: RoomState,
-  payload: any,
-  participantId: string,
-  participantNickname: string,
-): boolean {
-  const { canControlPlayback } = getParticipantPermissions(room, participantId);
-  if (!canControlPlayback) return false;
-  if (payload.currentMediaId !== room.currentMediaId) return false;
-
-  return advanceQueue(room, false, participantNickname);
-}
-
 function advanceQueue(
   room: RoomState,
-  natural: boolean,
+  payload: { currentMediaId?: string | null },
+  participantId: string,
   actor: string,
+  natural: boolean,
 ): boolean {
+  if (
+    !getParticipantPermissions(room, participantId).canControlPlayback ||
+    payload.currentMediaId !== room.currentMediaId
+  )
+    return false;
   const currentId = room.currentMediaId;
   const index = room.playlist.findIndex((item) => item.id === currentId);
   const current = room.playlist[index];
   if (!current) return false;
-  snapshotActiveItemPosition(room);
-  const following = room.playlist[index + 1];
-  const eligible = room.playlist.filter(
-    (item) => !current.isTemporary || item.id !== currentId,
+  const { eligible, played, choices } = queueAfterCurrent(
+    room,
+    index,
+    !natural || room.settings.autoplayNext,
   );
-  let played = (room.shufflePlayedIds ?? []).filter((id) =>
-    eligible.some((item) => item.id === id),
-  );
-  if (!played.includes(current.id)) played.push(current.id);
-  let next: PlaylistItem | undefined;
-  if (!natural || room.settings.autoplayNext) {
-    next = eligible.find((item) => item.id === room.nextMediaId);
-    if (!next && room.settings.shuffle) {
-      let remaining = eligible.filter((item) => !played.includes(item.id));
-      if (!remaining.length && room.settings.looping) {
-        played = [];
-        remaining = eligible.filter((item) => item.id !== currentId);
-        if (!remaining.length) remaining = eligible;
-      }
-      next = remaining[Math.floor(Math.random() * remaining.length)];
-    } else if (!next) {
-      next = following ?? (room.settings.looping ? eligible[0] : undefined);
-    }
-  }
+  const next =
+    choices.length > 1
+      ? choices[Math.floor(Math.random() * choices.length)]
+      : choices[0];
   if (!next && !natural && !current.isTemporary) return false;
+  if (current.isTemporary) delete room.flashbacks?.[current.id];
+  else current.lastPosition = currentPlaybackPosition(room);
   room.playlist = eligible;
-  room.shufflePlayedIds = played.filter((id) =>
-    eligible.some((item) => item.id === id),
-  );
+  room.shufflePlayedIds = [...played];
   if (next) {
     room.nextMediaId = null;
     room.currentMediaId = next.id;
@@ -451,12 +314,8 @@ function advanceQueue(
   return true;
 }
 
-export function applyClearPlaylist(
-  room: RoomState,
-  participantId: string,
-): boolean {
-  const { canEditPlaylist } = getParticipantPermissions(room, participantId);
-  if (!canEditPlaylist || room.playlist.length === 0) return false;
+function applyClearPlaylist(room: RoomState): boolean {
+  if (room.playlist.length === 0) return false;
 
   room.playlist = [];
   room.currentMediaId = null;
@@ -471,25 +330,16 @@ export function applyClearPlaylist(
   return true;
 }
 
-export function applyUpdateSettings(
-  room: RoomState,
-  payload: any,
-  participantId: string,
-): boolean {
-  const { isOwnerOrMod } = getParticipantPermissions(room, participantId);
-  if (!isOwnerOrMod) return false;
-  const {
-    controlMode: _legacyControlMode,
-    playlistMode: _legacyPlaylistMode,
-    requestLeaderOnPause: _legacyRequestLeaderOnPause,
-    unpauseWithoutLeader: _legacyUnpauseWithoutLeader,
-    ...nextSettings
-  } = payload.settings || {};
-  room.settings = { ...room.settings, ...nextSettings };
-  delete (room.settings as any).controlMode;
-  delete (room.settings as any).playlistMode;
-  delete (room.settings as any).requestLeaderOnPause;
-  delete (room.settings as any).unpauseWithoutLeader;
+function applyUpdateSettings(room: RoomState, payload: any): boolean {
+  const { autoplayNext, looping, shuffle } = {
+    ...room.settings,
+    ...payload.settings,
+  };
+  room.settings = {
+    autoplayNext,
+    looping,
+    ...(shuffle !== undefined ? { shuffle } : {}),
+  };
   return true;
 }
 
@@ -499,30 +349,11 @@ export function applyVideoEnded(
   participantId: string,
   participantNickname: string,
 ): boolean {
-  const { canControlPlayback } = getParticipantPermissions(room, participantId);
-  if (!canControlPlayback) return false;
-  if (payload.currentMediaId !== room.currentMediaId) return false;
-
-  return advanceQueue(room, true, participantNickname);
+  return advanceQueue(room, payload, participantId, participantNickname, true);
 }
 
-export function applyUpdateDuration(room: RoomState, payload: any): boolean {
-  const { mediaId, duration: newDuration } = payload;
-  const mediaItem = room.playlist.find((i) => i.id === mediaId);
-  if (mediaItem && typeof newDuration === "number" && newDuration > 0) {
-    mediaItem.duration = newDuration;
-    return true;
-  }
-  return false;
-}
-
-export function applySetNextItem(
-  room: RoomState,
-  payload: any,
-  participantId: string,
-): boolean {
-  const { canEditPlaylist } = getParticipantPermissions(room, participantId);
-  if (!canEditPlaylist || !room.currentMediaId) return false;
+function applySetNextItem(room: RoomState, payload: any): boolean {
+  if (!room.currentMediaId) return false;
 
   const currentIndex = room.playlist.findIndex(
     (i) => i.id === room.currentMediaId,
@@ -545,26 +376,8 @@ export function applySetNextItem(
   return true;
 }
 
-export function applyToggleItemTemporary(
-  room: RoomState,
-  payload: any,
-  participantId: string,
-): boolean {
-  const { canEditPlaylist } = getParticipantPermissions(room, participantId);
-  if (!canEditPlaylist) return false;
-
-  const target = room.playlist.find((i) => i.id === payload.itemId);
-  if (!target) return false;
-  target.isTemporary = !target.isTemporary;
-  return true;
-}
-
-export function applyShufflePlaylist(
-  room: RoomState,
-  participantId: string,
-): boolean {
-  const { canEditPlaylist } = getParticipantPermissions(room, participantId);
-  if (!canEditPlaylist || room.playlist.length < 3 || !room.currentMediaId) {
+function applyShufflePlaylist(room: RoomState): boolean {
+  if (room.playlist.length < 3 || !room.currentMediaId) {
     return false;
   }
 
@@ -578,48 +391,7 @@ export function applyShufflePlaylist(
   return true;
 }
 
-export function applyRequestLeader(
-  room: RoomState,
-  participantId: string,
-): boolean {
-  const participant = room.participants[participantId];
-  if (!participant) return false;
-
-  if (room.leaderId === participantId) return false;
-  if (room.leaderId && room.participants[room.leaderId]) return false;
-
-  room.leaderId = participantId;
-  return true;
-}
-
-export function applyReleaseLeader(
-  room: RoomState,
-  participantId: string,
-): boolean {
-  if (!room.leaderId) return false;
-  const { isOwnerOrMod } = getParticipantPermissions(room, participantId);
-  if (room.leaderId !== participantId && !isOwnerOrMod) return false;
-
-  room.leaderId = null;
-  return true;
-}
-
-export function applyTransferOwner(
-  room: RoomState,
-  payload: any,
-  participantId: string,
-): boolean {
-  const owner = room.participants[participantId];
-  const target = room.participants[payload.targetParticipantId];
-  if (owner?.role !== "owner" || !target || target.id === owner.id)
-    return false;
-
-  owner.role = "moderator";
-  target.role = "owner";
-  return true;
-}
-
-export function applyMediaReady(
+function applyMediaReady(
   room: RoomState,
   payload: any,
   participantId: string,
@@ -637,14 +409,12 @@ export function applyMediaReady(
   return true;
 }
 
-export function applyRewind(
+function applyRewind(
   room: RoomState,
   payload: any,
-  participantId: string,
   participantNickname: string,
 ): boolean {
-  const { canControlPlayback } = getParticipantPermissions(room, participantId);
-  if (!canControlPlayback || !room.currentMediaId) return false;
+  if (!room.currentMediaId) return false;
 
   saveFlashback(room);
   const duration =
@@ -662,13 +432,8 @@ export function applyRewind(
   return true;
 }
 
-export function applyFlashback(
-  room: RoomState,
-  participantId: string,
-  participantNickname: string,
-): boolean {
-  const { canControlPlayback } = getParticipantPermissions(room, participantId);
-  if (!canControlPlayback || !room.currentMediaId) return false;
+function applyFlashback(room: RoomState, participantNickname: string): boolean {
+  if (!room.currentMediaId) return false;
 
   const flashback = room.flashbacks?.[room.currentMediaId];
   if (!flashback) return false;
@@ -684,7 +449,7 @@ export function applyFlashback(
   return true;
 }
 
-export function applySendChat(
+function applySendChat(
   room: RoomState,
   payload: any,
   participantId: string,
@@ -712,90 +477,49 @@ export function applySendChat(
   return true;
 }
 
-export function applyUpdateRoomName(
-  room: RoomState,
-  payload: any,
-  participantId: string,
-): boolean {
-  const { isOwnerOrMod } = getParticipantPermissions(room, participantId);
-  if (!isOwnerOrMod) return false;
-  const { name: newName } = payload;
-  if (typeof newName === "string" && newName.trim().length > 0) {
-    room.name = newName.trim().slice(0, 100);
-    return true;
-  }
-  return false;
-}
-
-export function applyUpdateNickname(
-  room: RoomState,
-  payload: any,
-  participantId: string,
-): boolean {
-  const participant = room.participants[participantId];
-  if (!participant) return false;
-  const { nickname: newNick } = payload;
-  if (typeof newNick === "string" && newNick.trim().length > 0) {
-    participant.nickname = newNick.trim().slice(0, 50);
-    return true;
-  }
-  return false;
-}
-
-export function applyUpdateRole(
-  room: RoomState,
-  payload: any,
-  participantId: string,
-): boolean {
-  const changer = room.participants[participantId];
-  if (changer?.role !== "owner") return false;
-  const { targetParticipantId, role: newRole } = payload;
-  const target = room.participants[targetParticipantId];
-  if (
-    target &&
-    targetParticipantId !== participantId &&
-    ["moderator", "viewer"].includes(newRole)
-  ) {
-    target.role = newRole;
-    return true;
-  }
-  return false;
-}
-
-export function applyClaimHost(
+export function canApplySlowCommand(
   room: RoomState,
   participantId: string,
-): boolean {
-  const hasOwner = Object.values(room.participants).some(
-    (p) => p.role === "owner",
-  );
-  const claimer = room.participants[participantId];
-  if (!hasOwner && claimer) {
-    claimer.role = "owner";
-    return true;
+  type: string,
+) {
+  if (!Object.hasOwn(room.participants, participantId)) return false;
+  const permissions = getParticipantPermissions(room, participantId);
+  switch (type) {
+    case "next":
+    case "video_ended":
+    case "rewind":
+    case "flashback":
+    case "update_duration":
+      return permissions.canControlPlayback;
+    case "add_item":
+    case "add_items":
+    case "send_chat":
+    case "media_ready":
+    case "update_nickname":
+    case "request_leader":
+    case "claim_host":
+      return true;
+    case "remove_item":
+    case "reorder_playlist":
+    case "set_media":
+    case "clear_playlist":
+    case "set_next_item":
+    case "toggle_item_temporary":
+    case "shuffle_playlist":
+      return permissions.canEditPlaylist;
+    case "update_settings":
+    case "update_room_name":
+      return permissions.canManageRoom;
+    case "update_role":
+    case "transfer_owner":
+    case "kick_participant":
+      return permissions.isOwner;
+    case "release_leader":
+      return permissions.isLeader || permissions.isOwnerOrMod;
+    default:
+      return false;
   }
-  return false;
 }
-
-export function applyKickParticipant(
-  room: RoomState,
-  payload: any,
-  participantId: string,
-): boolean {
-  const kicker = room.participants[participantId];
-  if (kicker?.role !== "owner") return false;
-  const { targetParticipantId: kickTargetId } = payload;
-  const kickTarget = room.participants[kickTargetId];
-  if (kickTarget && kickTargetId !== participantId) {
-    delete room.participants[kickTargetId];
-    if (room.leaderId === kickTargetId) {
-      room.leaderId = null;
-    }
-    return true;
-  }
-  return false;
-}
-
 
 export function applySlowCommand(
   room: RoomState,
@@ -805,45 +529,65 @@ export function applySlowCommand(
   participantNickname: string,
   now = Date.now(),
 ): boolean {
+  if (!canApplySlowCommand(room, participantId, type)) return false;
+  const actor = room.participants[participantId];
   switch (type) {
     case "add_item":
       return applyAddItem(room, payload, participantId, participantNickname);
     case "add_items":
       return applyAddItems(room, payload, participantId, participantNickname);
     case "remove_item":
-      return applyRemoveItem(room, payload, participantId, participantNickname);
+      return applyRemoveItem(room, payload);
     case "reorder_playlist":
-      return applyReorderPlaylist(room, payload, participantId);
+      return applyReorderPlaylist(room, payload);
     case "set_media":
-      return applySetMedia(room, payload, participantId, participantNickname);
+      return applySetMedia(room, payload, participantNickname);
     case "next":
-      return applyNext(room, payload, participantId, participantNickname);
+      return advanceQueue(
+        room,
+        payload,
+        participantId,
+        participantNickname,
+        false,
+      );
     case "clear_playlist":
-      return applyClearPlaylist(room, participantId);
+      return applyClearPlaylist(room);
     case "update_settings":
-      return applyUpdateSettings(room, payload, participantId);
+      return applyUpdateSettings(room, payload);
     case "video_ended":
       return applyVideoEnded(room, payload, participantId, participantNickname);
-    case "update_duration":
-      return applyUpdateDuration(room, payload);
+    case "update_duration": {
+      const item = room.playlist.find((i) => i.id === payload.mediaId);
+      if (!item || !Number.isFinite(payload.duration) || payload.duration <= 0)
+        return false;
+      item.duration = payload.duration;
+      return true;
+    }
     case "set_next_item":
-      return applySetNextItem(room, payload, participantId);
-    case "toggle_item_temporary":
-      return applyToggleItemTemporary(room, payload, participantId);
+      return applySetNextItem(room, payload);
+    case "toggle_item_temporary": {
+      const item = room.playlist.find((i) => i.id === payload.itemId);
+      if (!item) return false;
+      item.isTemporary = !item.isTemporary;
+      return true;
+    }
     case "shuffle_playlist":
-      return applyShufflePlaylist(room, participantId);
+      return applyShufflePlaylist(room);
     case "request_leader":
-      return applyRequestLeader(room, participantId);
+      if (room.leaderId && Object.hasOwn(room.participants, room.leaderId))
+        return false;
+      room.leaderId = participantId;
+      return true;
     case "release_leader":
-      return applyReleaseLeader(room, participantId);
-    case "transfer_owner":
-      return applyTransferOwner(room, payload, participantId);
+      if (!room.leaderId) return false;
+      room.leaderId = null;
+      return true;
     case "media_ready":
       return applyMediaReady(room, payload, participantId);
     case "rewind":
-      return applyRewind(room, payload, participantId, participantNickname);
+      return applyRewind(room, payload, participantNickname);
     case "flashback":
-      return applyFlashback(room, participantId, participantNickname);
+      return applyFlashback(room, participantNickname);
     case "send_chat":
       return applySendChat(
         room,
@@ -853,15 +597,41 @@ export function applySlowCommand(
         now,
       );
     case "update_room_name":
-      return applyUpdateRoomName(room, payload, participantId);
+      if (typeof payload.name !== "string" || !payload.name.trim())
+        return false;
+      room.name = payload.name.trim().slice(0, 100);
+      return true;
     case "update_nickname":
-      return applyUpdateNickname(room, payload, participantId);
-    case "update_role":
-      return applyUpdateRole(room, payload, participantId);
+      if (typeof payload.nickname !== "string" || !payload.nickname.trim())
+        return false;
+      actor.nickname = payload.nickname.trim().slice(0, 50);
+      return true;
     case "claim_host":
-      return applyClaimHost(room, participantId);
+      if (Object.values(room.participants).some((p) => p.role === "owner"))
+        return false;
+      actor.role = "owner";
+      return true;
+    case "transfer_owner":
     case "kick_participant":
-      return applyKickParticipant(room, payload, participantId);
+    case "update_role": {
+      const id = payload.targetParticipantId;
+      if (id === participantId || !Object.hasOwn(room.participants, id))
+        return false;
+      const target = room.participants[id];
+      if (type === "kick_participant") {
+        delete room.participants[id];
+        if (room.leaderId === id) room.leaderId = null;
+      } else if (type === "transfer_owner") {
+        if (target.id === actor.id) return false;
+        actor.role = "moderator";
+        target.role = "owner";
+      } else {
+        if (payload.role !== "moderator" && payload.role !== "viewer")
+          return false;
+        target.role = payload.role;
+      }
+      return true;
+    }
     default:
       return false;
   }

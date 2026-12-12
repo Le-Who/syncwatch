@@ -24,31 +24,29 @@ const b = "20000000-0000-4000-8000-000000000002";
 const owner = "30000000-0000-4000-8000-000000000001";
 let db: PGlite;
 const client = {
-  rpc: async (_name: string, args: any) => {
-    try {
-      await db.query(
-        "select public.sync_room_state($1::uuid,$2::uuid,$3::jsonb)",
-        [args.p_room_id, args.p_owner_id, JSON.stringify(args.p_state)],
-      );
-      return { error: null };
-    } catch (error) {
-      return { error };
-    }
-  },
+  rpc: (_name: string, args: any) => ({
+    abortSignal: async () => {
+      try {
+        await db.query(
+          "select public.sync_room_state($1::uuid,$2::uuid,$3::jsonb)",
+          [args.p_room_id, args.p_owner_id, JSON.stringify(args.p_state)],
+        );
+        return { error: null };
+      } catch (error) {
+        return { error };
+      }
+    },
+  }),
   from: () => ({
     select: (columns: string) => ({
       eq: (_column: string, id: string) => ({
-        maybeSingle: async () => {
+        abortSignal: async () => {
           try {
-            return {
-              data: (
-                await db.query(
-                  `select ${columns} from public.rooms where id=$1::uuid`,
-                  [id],
-                )
-              ).rows[0],
-              error: null,
-            };
+            const { rows } = await db.query(
+              `select ${columns} from public.rooms where id=$1::uuid`,
+              [id],
+            );
+            return { data: rows, status: 200, count: rows.length };
           } catch (error) {
             return { data: null, error };
           }
@@ -66,7 +64,8 @@ beforeAll(async () => {
   const files = (await readdir("supabase/migrations"))
     .filter((f) => f.endsWith(".sql"))
     .sort();
-  for (const file of files.filter((f) => f.startsWith("000")))
+  const roleMigration = "00011_rename_guest_to_viewer.sql";
+  for (const file of files.filter((f) => f < roleMigration))
     await db.exec(await readFile(`supabase/migrations/${file}`, "utf8"));
   await db.query(
     "insert into public.rooms(id,name,settings,owner_id) values($1,'Legacy preserved','{\"autoplayNext\":false,\"looping\":true}', $2)",
@@ -80,7 +79,11 @@ beforeAll(async () => {
     "insert into public.playback_snapshots(room_id,media_item_id,status,base_position,base_timestamp,rate,version,updated_by) values($1,$2,'buffering',12,1000,1,7,'Friend')",
     [legacyId, a],
   );
-  for (const file of files.filter((f) => !f.startsWith("000")))
+  await db.query(
+    "insert into public.room_members(room_id,user_id,nickname,role) values($1,$2,'Friend','guest')",
+    [legacyId, b],
+  );
+  for (const file of files.filter((f) => f >= roleMigration))
     await db.exec(await readFile(`supabase/migrations/${file}`, "utf8"));
 }, 30000);
 afterAll(async () => {
@@ -88,6 +91,19 @@ afterAll(async () => {
 });
 
 describe("migration-backed persistence and server-only RPC", () => {
+  it("renames existing guests and enforces the new role constraint", async () => {
+    const { rows } = await db.query(
+      "select role from public.room_members where room_id=$1",
+      [legacyId],
+    );
+    expect(rows).toEqual([{ role: "viewer" }]);
+    await expect(
+      db.query("update public.room_members set role='guest' where room_id=$1", [
+        legacyId,
+      ]),
+    ).rejects.toMatchObject({ code: "23514" });
+  });
+
   it("backfills existing relational data and normalizes legacy playback", async () => {
     expect(await loadRoomFromDB(legacyId, client)).toMatchObject({
       name: "Legacy preserved",

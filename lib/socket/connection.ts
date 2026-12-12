@@ -4,7 +4,7 @@ import { checkRedisRateLimit, getRedisClient } from "../redis-rate-limit";
 import { getRedisRoom, setRedisRoomCAS } from "../redis-actor";
 import { persistRoomState, loadRoomFromDB, isSystemDegraded } from "../db-sync";
 import { createEmptyRoom, sanitizeRoom } from "../room-handler";
-import { Participant, RoomState } from "../types";
+import { MAX_CONNECTION_IDS, type Participant, type RoomState } from "../types";
 import { SocketContext } from "./context";
 import { RoomEventBus } from "../room-event-bus";
 import {
@@ -16,13 +16,14 @@ import {
 import { getClientIp } from "../rate-limit";
 import { z } from "zod";
 import { parseReaction } from "../reactions";
+import { nicknameSchema, roomIdSchema } from "../zod-schemas";
 
 const roomRequestSchema = z.object({
-  roomId: z.string().min(1).max(128),
+  roomId: roomIdSchema,
   snapshotRequestId: z.string().max(64).optional().catch(undefined),
 });
 const joinRoomSchema = roomRequestSchema.extend({
-  nickname: z.string().max(50).optional(),
+  nickname: nicknameSchema.optional(),
 });
 
 export function handleConnectionEvents(
@@ -337,6 +338,16 @@ export function handleConnectionEvents(
         now,
         socket.id,
       );
+      if (
+        (nextRoom.participants[pId].connectionIds?.length ?? 0) >
+        MAX_CONNECTION_IDS
+      ) {
+        socket.emit("error", {
+          message:
+            "Too many connections for this participant. Close another tab and retry.",
+        });
+        return;
+      }
       const success = await setRedisRoomCAS(
         roomId,
         nextRoom,

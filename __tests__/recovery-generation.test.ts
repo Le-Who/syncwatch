@@ -68,7 +68,11 @@ it("recovers seq100 from a correlated lower hydrated lifetime and retires old fr
     from: () => ({
       select: () => ({
         eq: () => ({
-          maybeSingle: async () => ({ data: { state: durable }, error: null }),
+          abortSignal: async () => ({
+            data: [{ state: durable }],
+            status: 200,
+            count: 1,
+          }),
         }),
       }),
     }),

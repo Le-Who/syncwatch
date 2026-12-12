@@ -1,6 +1,5 @@
 const config = {
   entry: [
-    "server.ts",
     "app/**/{page,layout,route,loading,error,global-error,not-found,template,default}.{ts,tsx}",
     "{app,components,hooks,lib,__tests__}/**/*.test.{ts,tsx}",
     "e2e/**/*.spec.ts",

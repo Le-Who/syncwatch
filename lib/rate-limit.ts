@@ -15,9 +15,14 @@ export function createInMemoryRateLimiter(options?: {
   const maxKeys = options?.maxKeys ?? 10_000;
   const records = new Map<string, RateLimitRecord>();
 
+  let earliestReset = Infinity;
+
   function removeExpired(currentTime: number) {
+    if (currentTime < earliestReset) return;
+    earliestReset = Infinity;
     for (const [key, record] of records) {
       if (record.resetTime <= currentTime) records.delete(key);
+      else earliestReset = Math.min(earliestReset, record.resetTime);
     }
   }
 
@@ -30,15 +35,14 @@ export function createInMemoryRateLimiter(options?: {
         if (!record && records.size >= maxKeys) {
           removeExpired(currentTime);
           if (records.size >= maxKeys) {
-            const oldestKey = records.keys().next().value as string | undefined;
-            if (oldestKey) records.delete(oldestKey);
+            const oldest = records.keys().next();
+            if (!oldest.done) records.delete(oldest.value);
           }
         }
         records.delete(identifier);
-        records.set(identifier, {
-          count: 1,
-          resetTime: currentTime + windowMs,
-        });
+        const resetTime = currentTime + windowMs;
+        earliestReset = Math.min(earliestReset, resetTime);
+        records.set(identifier, { count: 1, resetTime });
         return true;
       }
 
@@ -83,12 +87,8 @@ export function getClientIp(
 }
 
 export function getAppRouteClientIp(headers: HeaderSource): string {
-  const directAddress =
-    readHeader(headers, "x-syncwatch-client-ip") || "unknown";
-  if (process.env.TRUST_PROXY === "true") {
-    const forwardedFor = readHeader(headers, "x-forwarded-for");
-    const firstAddress = forwardedFor?.split(",", 1)[0]?.trim();
-    if (firstAddress) return firstAddress;
-  }
-  return directAddress;
+  return getClientIp(
+    headers,
+    readHeader(headers, "x-syncwatch-client-ip") || "unknown",
+  );
 }

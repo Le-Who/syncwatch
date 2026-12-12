@@ -1,8 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { GET } from "../route";
 import yts from "yt-search";
 import * as rateLimit from "@/lib/redis-rate-limit";
-import { EventEmitter } from "events";
 
 vi.mock("yt-search", () => {
   return {
@@ -17,6 +15,10 @@ vi.mock("worker_threads", () => {
     constructor(_code: string, options: any) {
       super();
       setTimeout(async () => {
+        if (options.workerData.query === "silent-exit") {
+          this.emit("exit", 0);
+          return;
+        }
         if ((global as any).forceWorkerThrow) {
           this.emit("error", new Error("yts crashed"));
           return;
@@ -42,8 +44,11 @@ vi.mock("worker_threads", () => {
 });
 
 describe("GET /api/youtube/search", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
+  let GET: typeof import("../route").GET;
+  beforeEach(async () => {
+    vi.resetModules();
+    vi.resetAllMocks();
+    GET = (await import("../route")).GET;
     vi.mocked(rateLimit.checkRedisRateLimit).mockResolvedValue(true);
     delete process.env.YOUTUBE_API_KEY;
   });
@@ -122,6 +127,103 @@ describe("GET /api/youtube/search", () => {
     });
 
     expect(data.videos[1].author).toBe("Unknown");
+  });
+
+  it("keeps playable search results when another row has no URL", async () => {
+    vi.mocked(yts).mockResolvedValueOnce({
+      videos: [
+        { title: "Unavailable" },
+        { title: "Valid", url: "https://youtu.be/clip" },
+      ],
+    } as any);
+    const response = await GET(
+      createRequest("http://localhost/api/youtube/search?q=mixed"),
+    );
+    expect((await response.json()).videos).toEqual([
+      expect.objectContaining({ title: "Valid" }),
+    ]);
+  });
+
+  it("shares overlapping scrapes, still charges each request and retries failures", async () => {
+    const lookup = () =>
+      GET(createRequest("http://localhost/api/youtube/search?q=retry"));
+    vi.mocked(yts).mockRejectedValue(new Error("offline"));
+    const responses = await Promise.all([lookup(), lookup()]);
+    expect(responses.map((r) => r.status)).toEqual([503, 503]);
+    expect(rateLimit.checkRedisRateLimit).toHaveBeenCalledTimes(2);
+    expect(yts).toHaveBeenCalledTimes(1);
+    vi.mocked(yts).mockResolvedValueOnce({ videos: [] } as any);
+    expect((await lookup()).status).toBe(200);
+    expect(yts).toHaveBeenCalledTimes(2);
+  });
+
+  it("skips Google results with missing video IDs", async () => {
+    vi.stubEnv("YOUTUBE_API_KEY", "test-only");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        Response.json({
+          items: [
+            { id: {}, snippet: { title: "Missing ID" } },
+            { id: { videoId: "valid" }, snippet: { title: "Found" } },
+          ],
+        }),
+      ),
+    );
+    try {
+      const response = await GET(
+        createRequest("http://localhost/api/youtube/search?q=google"),
+      );
+      expect((await response.json()).videos).toEqual([
+        expect.objectContaining({ title: "Found" }),
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("bypasses Google for one minute after five failures", async () => {
+    const time = vi.spyOn(Date, "now").mockReturnValue(1000);
+    const google = vi.fn().mockRejectedValue(new Error("offline"));
+    vi.stubEnv("YOUTUBE_API_KEY", "test-only");
+    vi.stubGlobal("fetch", google);
+    vi.mocked(yts).mockResolvedValue({ videos: [] } as any);
+    const lookup = (i: number) =>
+      GET(createRequest(`http://localhost/api/youtube/search?q=breaker${i}`));
+    try {
+      for (let i = 0; i < 6; i++) expect((await lookup(i)).status).toBe(200);
+      expect(google).toHaveBeenCalledTimes(5);
+      time.mockReturnValue(61_001);
+      expect((await lookup(6)).status).toBe(200);
+      expect(google).toHaveBeenCalledTimes(6);
+    } finally {
+      time.mockRestore();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("returns 503 if both the Google API and its fallback fail", async () => {
+    vi.stubEnv("YOUTUBE_API_KEY", "test-only");
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("unavailable")));
+    vi.mocked(yts).mockRejectedValueOnce(new Error("worker failed"));
+    try {
+      const response = await GET(
+        createRequest("http://localhost/api/youtube/search?q=double-failure"),
+      );
+      expect(response.status).toBe(503);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("returns 503 if the worker exits cleanly without posting a result", async () => {
+    const response = await GET(
+      createRequest("http://localhost/api/youtube/search?q=silent-exit"),
+    );
+    expect(response.status).toBe(503);
   });
 
   it("should return 503 if yt-search throws an error resulting in service unavailability", async () => {

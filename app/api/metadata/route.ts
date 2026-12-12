@@ -62,12 +62,10 @@ export async function GET(request: NextRequest) {
       });
       parser.write(content);
       parser.end();
-      if (title.trim())
+      title = title.trim();
+      if (title)
         return NextResponse.json({
-          title: title
-            .trim()
-            .replace(/\s*-\s*(YouTube|Twitch)$/, "")
-            .trim(),
+          title: title.replace(/-\s*(YouTube|Twitch)$/, "").trimEnd(),
         });
     }
   } catch (error) {

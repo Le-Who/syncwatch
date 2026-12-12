@@ -55,15 +55,13 @@ describe("commands belong to the observed playback run", () => {
   it("rejects a command from a retired cache lifetime even with the same media run", async () => {
     const { room, repository, execute } = fixture();
     const current = { ...room, generation: "restored-cache" };
-    await repository.compareAndSet(room.id, room.version, {
-      ...current,
-      version: room.version + 1,
-    });
+    await repository.expire(room.id, 0);
+    expect(await repository.compareAndSet(room.id, 0, current)).toBe(true);
     expect(
       await execute("seek", {
         position: 123,
         mediaRun: 0,
-        roomGeneration: "retired-cache",
+        roomGeneration: room.generation!,
       }),
     ).toMatchObject({ code: "STALE_MEDIA" });
     expect((await repository.get(room.id))?.playback.basePosition).toBe(0);

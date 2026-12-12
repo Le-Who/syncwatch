@@ -35,7 +35,6 @@ export function Scrubber({
   const [isScrubbing, setIsScrubbing] = useState(false);
 
   const scrubPercentRef = useRef<number>(0);
-  const lastFormattedSecondRef = useRef<number>(-1);
 
   useLayoutEffect(() => {
     seekHandlersRef.current = { onSeekEnd, onSeekCancel };
@@ -51,59 +50,35 @@ export function Scrubber({
   useLayoutEffect(() => () => cancelDrag(), [canControl, duration, cancelDrag]);
 
   useEffect(() => {
-    let animationFrameId: number;
-    let isMounted = true;
+    if (isScrubbing) return;
 
+    let frame: number;
+    let lastTime = -1;
     const updateProgress = () => {
-      if (!isMounted) return;
+      frame = requestAnimationFrame(updateProgress);
+      const player = playerRef.current;
+      const bar = progressBarRef.current;
+      const label = timeDisplayRef.current;
+      if (!player || !bar || !label) return;
+      const time = player.getCurrentTime?.() ?? player.currentTime ?? 0;
+      if (!Number.isFinite(time) || time === lastTime) return;
 
-      if (
-        !isScrubbing &&
-        playerRef.current &&
-        progressBarRef.current &&
-        timeDisplayRef.current
-      ) {
-        const currentTime = playerRef.current.getCurrentTime
-          ? playerRef.current.getCurrentTime()
-          : playerRef.current.currentTime || 0;
-
-        let percent = 0;
-        if (duration > 0) {
-          percent = Math.min(100, Math.max(0, (currentTime / duration) * 100));
-        }
-
-        requestAnimationFrame(() => {
-          if (progressBarRef.current) {
-            progressBarRef.current.style.width = `${percent}%`;
-          }
-          const flooredSecond = Math.floor(currentTime);
-          if (
-            timeDisplayRef.current &&
-            flooredSecond !== lastFormattedSecondRef.current
-          ) {
-            lastFormattedSecondRef.current = flooredSecond;
-            timeDisplayRef.current.innerText = formatTime(flooredSecond);
-            sliderRef.current?.setAttribute(
-              "aria-valuenow",
-              String(Math.max(0, Math.min(duration, currentTime))),
-            );
-            sliderRef.current?.setAttribute(
-              "aria-valuetext",
-              `${formatTime(flooredSecond)} of ${formatTime(duration)}`,
-            );
-          }
-        });
+      const position = Math.max(0, Math.min(duration, time));
+      bar.style.width = duration > 0 ? `${(position / duration) * 100}%` : "0%";
+      if (Math.floor(time) !== Math.floor(lastTime)) {
+        const formatted = formatTime(time);
+        label.textContent = formatted;
+        sliderRef.current?.setAttribute("aria-valuenow", String(position));
+        sliderRef.current?.setAttribute(
+          "aria-valuetext",
+          `${formatted} of ${formatTime(duration)}`,
+        );
       }
-
-      animationFrameId = requestAnimationFrame(updateProgress);
+      lastTime = time;
     };
 
     updateProgress();
-
-    return () => {
-      isMounted = false;
-      cancelAnimationFrame(animationFrameId);
-    };
+    return () => cancelAnimationFrame(frame);
   }, [playerRef, duration, isScrubbing]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -138,23 +113,20 @@ export function Scrubber({
 
   const updateScrubPosition = (clientX: number) => {
     const rect = sliderRef.current?.getBoundingClientRect();
-    if (!rect) return;
+    if (!rect?.width) return;
 
     let percent = (clientX - rect.left) / rect.width;
     percent = Math.max(0, Math.min(1, percent));
     scrubPercentRef.current = percent;
 
-    requestAnimationFrame(() => {
-      if (progressBarRef.current) {
-        progressBarRef.current.style.transition = "none";
-        progressBarRef.current.style.width = `${percent * 100}%`;
-      }
-      if (timeDisplayRef.current) {
-        timeDisplayRef.current.innerText = formatTime(
-          Math.round(percent * duration),
-        );
-      }
-    });
+    if (progressBarRef.current) {
+      progressBarRef.current.style.width = `${percent * 100}%`;
+    }
+    if (timeDisplayRef.current) {
+      timeDisplayRef.current.textContent = formatTime(
+        Math.round(percent * duration),
+      );
+    }
   };
 
   const handlePointerMoveHover = (e: React.PointerEvent<HTMLDivElement>) => {

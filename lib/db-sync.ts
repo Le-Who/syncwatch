@@ -20,10 +20,13 @@ function getDeterministicUUID(roomId: string): string {
 
 const writeBehindQueue = new Set<string>();
 
+const WORKER_INTERVAL_MS = 10_000;
+const SNAPSHOT_TIMEOUT_MS = 8_000;
+
 const MARK_DIRTY = `
   local previous = redis.call("ZSCORE", KEYS[1], ARGV[1])
   local score = tonumber(ARGV[2])
-  if previous then score = math.max(score, tonumber(previous) + 1) end
+  if previous then score = math.max(score - ${WORKER_INTERVAL_MS}, tonumber(previous) + 1) end
   return redis.call("ZADD", KEYS[1], score, ARGV[1])
 `;
 
@@ -68,7 +71,7 @@ export const markRoomForSync = (roomId: string) => {
 };
 
 export const persistRoomState = (
-  room: RoomState,
+  room: Pick<RoomState, "id">,
   supabase: SupabaseClient | null,
 ) => {
   if (!supabase) return;
@@ -87,71 +90,65 @@ const forcePersistRoom = async (
     unpauseWithoutLeader: _legacyUnpauseWithoutLeader,
     ...settings
   } = room.settings as any;
+  const controller = new AbortController();
+  const deadline = setTimeout(() => controller.abort(), SNAPSHOT_TIMEOUT_MS);
   try {
-    const { error } = await supabase.rpc("sync_room_state", {
-      p_room_id: getDeterministicUUID(room.id),
-      p_owner_id: getDeterministicUUID(
-        Object.values(room.participants).find((p) => p.role === "owner")?.id ||
-          room.id,
-      ),
-      p_state: {
-        name: room.name,
-        mediaRun: room.mediaRun ?? 0,
-        sequence: room.sequence,
-        nextMediaId: room.nextMediaId ?? null,
-        shufflePlayedIds: room.shufflePlayedIds ?? [],
-        settings,
-        participantRoles: Object.values(room.participants).map(
-          ({ id, nickname, role, joinedAt }) => ({
-            id,
-            nickname,
-            role,
-            joinedAt,
-          }),
+    const { error } = await supabase
+      .rpc("sync_room_state", {
+        p_room_id: getDeterministicUUID(room.id),
+        p_owner_id: getDeterministicUUID(
+          Object.values(room.participants).find((p) => p.role === "owner")
+            ?.id || room.id,
         ),
-        chat: room.chat ?? [],
-        leaderId: room.leaderId,
-        flashbacks: room.flashbacks ?? {},
-        playlist: room.playlist.map((item, index) => ({
-          id: item.id,
-          url: item.url,
-          provider: item.provider,
-          title: item.title,
-          duration: item.duration,
-          addedBy: item.addedBy,
-          requesterId: item.requesterId,
-          author: item.author,
-          startPosition: item.startPosition || 0,
-          aspectRatio: item.aspectRatio,
-          isTemporary: item.isTemporary,
-          position: index,
-          lastPosition: item.lastPosition || 0,
-          thumbnail: item.thumbnail,
-        })),
-        playback: {
-          mediaItemId: room.currentMediaId,
-          status: room.playback.status,
-          basePosition: room.playback.basePosition,
-          baseTimestamp: room.playback.baseTimestamp,
-          rate: room.playback.rate,
-          updatedBy: room.playback.updatedBy,
-          lastActionNonce: room.playback.lastActionNonce,
+        p_state: {
+          name: room.name,
+          mediaRun: room.mediaRun ?? 0,
+          sequence: room.sequence,
+          nextMediaId: room.nextMediaId ?? null,
+          shufflePlayedIds: room.shufflePlayedIds ?? [],
+          settings,
+          participantRoles: Object.values(room.participants).map(
+            ({ id, nickname, role, joinedAt }) => ({
+              id,
+              nickname,
+              role,
+              joinedAt,
+            }),
+          ),
+          chat: room.chat ?? [],
+          leaderId: room.leaderId,
+          flashbacks: room.flashbacks ?? {},
+          playlist: room.playlist.map((item, index) => ({
+            id: item.id,
+            url: item.url,
+            provider: item.provider,
+            title: item.title,
+            duration: item.duration,
+            addedBy: item.addedBy,
+            requesterId: item.requesterId,
+            author: item.author,
+            startPosition: item.startPosition || 0,
+            aspectRatio: item.aspectRatio,
+            isTemporary: item.isTemporary,
+            position: index,
+            lastPosition: item.lastPosition || 0,
+            thumbnail: item.thumbnail,
+          })),
+          playback: {
+            mediaItemId: room.currentMediaId,
+            status: room.playback.status,
+            basePosition: room.playback.basePosition,
+            baseTimestamp: room.playback.baseTimestamp,
+            rate: room.playback.rate,
+            updatedBy: room.playback.updatedBy,
+            lastActionNonce: room.playback.lastActionNonce,
+          },
+          version: room.version,
         },
-        version: room.version,
-      },
-    });
+      })
+      .abortSignal(controller.signal);
 
-    if (error) {
-      if (error.code === "22P02") {
-        console.warn(
-          `[Poison Pill] Dropping invalid UUID task for room ${room.id}:`,
-          error,
-        );
-        return;
-      }
-      console.error(`Failed to persist room ${room.id} via RPC:`, error);
-      throw error;
-    }
+    if (error) throw error;
   } catch (err: any) {
     if (err?.code === "22P02") {
       console.warn(`[Poison Pill] Dropping invalid task:`, err);
@@ -159,6 +156,8 @@ const forcePersistRoom = async (
     }
     console.error(`Fatal error persisting room ${room.id}`, err);
     throw err;
+  } finally {
+    clearTimeout(deadline);
   }
 };
 
@@ -167,17 +166,27 @@ export async function loadRoomFromDB(
   supabase: SupabaseClient | null,
 ): Promise<RoomState | null> {
   if (!supabase) return null;
+  const controller = new AbortController();
+  const deadline = setTimeout(() => controller.abort(), SNAPSHOT_TIMEOUT_MS);
   try {
-    const { data: roomData, error } = await supabase
+    const { data: rows, error, status, count } = await supabase
       .from("rooms")
-      .select("state")
+      .select("state", { count: "exact" })
       .eq("id", getDeterministicUUID(roomId))
-      .maybeSingle();
+      .abortSignal(controller.signal);
 
     if (error) throw error;
-    if (!roomData) return null;
+    if (
+      status !== 200 ||
+      !Array.isArray(rows) ||
+      rows.length > 1 ||
+      count !== rows.length
+    ) {
+      throw new Error("Invalid room lookup response");
+    }
+    if (!rows.length) return null;
 
-    const dbState = roomData.state as any;
+    const dbState = rows[0]?.state;
     if (
       !dbState ||
       typeof dbState !== "object" ||
@@ -265,148 +274,102 @@ export async function loadRoomFromDB(
   } catch (err) {
     console.error(`Failed to load room ${roomId} from DB:`, err);
     throw err;
+  } finally {
+    clearTimeout(deadline);
+  }
+}
+
+const RELEASE_LOCK = `
+  if redis.call("GET", KEYS[1]) ~= ARGV[1] then return 0 end
+  return redis.call("DEL", KEYS[1])
+`;
+
+let activeBatch: Promise<void> | null = null;
+
+async function syncQueue(supabase: SupabaseClient, mode: "worker" | "flush") {
+  const redis = getRedisClient();
+  const worker = mode === "worker";
+  const key = "pending_db_syncs";
+  let queue: Array<{ roomId: string; score?: string }>;
+
+  if (redis) {
+    const rows = worker
+      ? redis.zrangebyscore(
+          key,
+          "-inf",
+          Date.now() - 5000,
+          "WITHSCORES",
+          "LIMIT",
+          0,
+          50,
+        )
+      : redis.zrangebyscore(key, "-inf", "+inf", "WITHSCORES");
+    queue = scoredQueue(await rows.catch(() => []));
+  } else {
+    queue = Array.from(writeBehindQueue)
+      .slice(0, worker ? 50 : undefined)
+      .map((roomId) => ({ roomId }));
+    for (const { roomId } of queue) writeBehindQueue.delete(roomId);
+    if (writeBehindQueue.size > 3000) {
+      console.warn(
+        "Write-behind queue exceeded 3000 items. Dropping oldest to prevent OOM.",
+      );
+      for (const id of writeBehindQueue) {
+        if (writeBehindQueue.size <= 2000) break;
+        writeBehindQueue.delete(id);
+      }
+    }
+  }
+
+  async function syncRoom({ roomId, score }: (typeof queue)[number]) {
+    const lock = `db_sync_lock:${roomId}`;
+    let owner: string | undefined;
+    try {
+      const room = await getRedisRoom(roomId);
+      if (room && worker && redis) {
+        const token = crypto.randomUUID();
+        if ((await redis.set(lock, token, "PX", 10_000, "NX")) !== "OK") return;
+        owner = token;
+      }
+      if (room) await forcePersistRoom(room, supabase);
+      if (redis) {
+        await redis
+          .eval(COMPLETE_DIRTY, 1, key, roomId, score!, "")
+          .catch(() => {});
+      }
+    } catch {
+      if (!redis) writeBehindQueue.add(roomId);
+      else if (worker) {
+        const retryAt = Date.now() + (owner ? 60_000 : 0);
+        await redis
+          .eval(COMPLETE_DIRTY, 1, key, roomId, score!, retryAt)
+          .catch(() => {});
+      }
+    } finally {
+      if (owner && redis) {
+        await redis.eval(RELEASE_LOCK, 1, lock, owner).catch(() => {});
+      }
+    }
+  }
+
+  const batchSize = worker ? 10 : 1;
+  for (let i = 0; i < queue.length; i += batchSize) {
+    await Promise.allSettled(queue.slice(i, i + batchSize).map(syncRoom));
   }
 }
 
 export function startDbSyncWorker(supabase: SupabaseClient | null) {
   if (!supabase) return null;
-  return setInterval(async () => {
-    const redisClient = getRedisClient();
-    let queue: Array<{ roomId: string; score?: string }> = [];
-
-    if (redisClient) {
-      const cutoff = Date.now() - 5000;
-      queue = scoredQueue(
-        await redisClient
-          .zrangebyscore(
-            "pending_db_syncs",
-            "-inf",
-            cutoff,
-            "WITHSCORES",
-            "LIMIT",
-            0,
-            50,
-          )
-          .catch(() => []),
-      );
-    } else {
-      if (writeBehindQueue.size === 0) return;
-      queue = Array.from(writeBehindQueue)
-        .slice(0, 50)
-        .map((roomId) => ({ roomId }));
-      queue.forEach(({ roomId }) => writeBehindQueue.delete(roomId));
-
-      if (writeBehindQueue.size > 3000) {
-        console.warn(
-          "Write-behind queue exceeded 3000 items. Dropping oldest to prevent OOM.",
-        );
-        const excess = Array.from(writeBehindQueue).slice(
-          0,
-          writeBehindQueue.size - 2000,
-        );
-        excess.forEach((q) => writeBehindQueue.delete(q));
-      }
-    }
-
-    const BATCH_SIZE = 10;
-    for (let i = 0; i < queue.length; i += BATCH_SIZE) {
-      const batch = queue.slice(i, i + BATCH_SIZE);
-
-      const roomStrs = await Promise.allSettled(
-        batch.map(({ roomId }) => getRedisRoom(roomId)),
-      );
-
-      const promises = batch.map(async ({ roomId, score }, index) => {
-        let room;
-        const result = roomStrs[index];
-        if (result.status === "rejected") {
-          if (!redisClient) writeBehindQueue.add(roomId);
-          return;
-        }
-        if (result.status === "fulfilled" && result.value) {
-          room = result.value;
-        }
-
-        if (!room) {
-          if (redisClient) {
-            await redisClient
-              .eval(COMPLETE_DIRTY, 1, "pending_db_syncs", roomId, score!, "")
-              .catch(() => {});
-          }
-          return;
-        }
-
-        try {
-          const lockAcquired = redisClient
-            ? await redisClient.set(
-                `db_sync_lock:${roomId}`,
-                "1",
-                "PX",
-                10000,
-                "NX",
-              )
-            : "OK";
-
-          if (lockAcquired !== "OK") return;
-
-          await forcePersistRoom(room, supabase);
-
-          if (redisClient) {
-            await redisClient
-              .eval(COMPLETE_DIRTY, 1, "pending_db_syncs", roomId, score!, "")
-              .catch(() => {});
-            await redisClient.del(`db_sync_lock:${roomId}`).catch(() => {});
-          }
-        } catch (err) {
-          if (redisClient) {
-            await redisClient.del(`db_sync_lock:${roomId}`).catch(() => {});
-            await redisClient
-              .eval(
-                COMPLETE_DIRTY,
-                1,
-                "pending_db_syncs",
-                roomId,
-                score!,
-                Date.now() + 60000,
-              )
-              .catch(() => {});
-          } else {
-            writeBehindQueue.add(roomId);
-          }
-        }
-      });
-      await Promise.allSettled(promises);
-    }
-  }, 10000);
+  return setInterval(() => {
+    activeBatch ??= syncQueue(supabase, "worker").finally(() => {
+      activeBatch = null;
+    });
+    return activeBatch;
+  }, WORKER_INTERVAL_MS);
 }
 
 export async function flushDbSyncQueue(supabase: SupabaseClient | null) {
   if (!supabase) return;
-  const redisClient = getRedisClient();
-  let queue: Array<{ roomId: string; score?: string }> = [];
-
-  if (redisClient) {
-    queue = scoredQueue(
-      await redisClient
-        .zrangebyscore("pending_db_syncs", "-inf", "+inf", "WITHSCORES")
-        .catch(() => []),
-    );
-  } else {
-    queue = Array.from(writeBehindQueue).map((roomId) => ({ roomId }));
-  }
-
-  for (const { roomId, score } of queue) {
-    if (!redisClient) writeBehindQueue.delete(roomId);
-    try {
-      const room = await getRedisRoom(roomId);
-      if (room) await forcePersistRoom(room, supabase);
-      if (redisClient) {
-        await redisClient
-          .eval(COMPLETE_DIRTY, 1, "pending_db_syncs", roomId, score!, "")
-          .catch(() => {});
-      }
-    } catch {
-      if (!redisClient) writeBehindQueue.add(roomId);
-    }
-  }
+  if (activeBatch) await activeBatch;
+  await syncQueue(supabase, "flush");
 }

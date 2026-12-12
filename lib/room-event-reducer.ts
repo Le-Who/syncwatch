@@ -8,13 +8,21 @@ export type CanonicalRoomConsumer = {
   pendingPlayback?: CanonicalPlayback;
 };
 
+function newerPlayback(
+  pending: CanonicalPlayback | undefined,
+  sequence: number,
+) {
+  return pending && pending.sequence > sequence ? pending : undefined;
+}
+
 export function reduceCanonicalRoomEvent(
   state: CanonicalRoomConsumer,
   event: RoomEvent,
 ): CanonicalRoomConsumer {
   if (event.type === "room_state") {
+    const sameRoom = state.room.id === event.room.id;
     if (
-      state.room.id === event.room.id &&
+      sameRoom &&
       (state.room.generation ?? "legacy") !==
         (event.room.generation ?? "legacy")
     ) {
@@ -26,13 +34,14 @@ export function reduceCanonicalRoomEvent(
           }
         : state;
     }
+    const fullSequence = state.fullSequence ?? state.room.sequence;
     if (
-      state.room.id === event.room.id &&
-      event.room.sequence < (state.fullSequence ?? state.room.sequence)
-    ) {
+      sameRoom &&
+      (event.room.sequence < fullSequence ||
+        (event.room.sequence === fullSequence &&
+          event.room.version < state.room.version))
+    )
       return state;
-    }
-    const sameRoom = state.room.id === event.room.id;
     const room =
       sameRoom && event.room.sequence < state.room.sequence
         ? {
@@ -49,10 +58,10 @@ export function reduceCanonicalRoomEvent(
         state.deliveryVersion +
         (!sameRoom || event.room.sequence >= state.room.sequence ? 1 : 0),
       fullSequence: event.room.sequence,
-      pendingPlayback: sameRoom ? state.pendingPlayback : undefined,
+      pendingPlayback: sameRoom
+        ? newerPlayback(state.pendingPlayback, room.sequence)
+        : undefined,
     };
-    if (next.pendingPlayback && next.pendingPlayback.sequence <= room.sequence)
-      next.pendingPlayback = undefined;
     return next.pendingPlayback
       ? reduceCanonicalRoomEvent(next, {
           type: "playback_updated",
@@ -79,14 +88,12 @@ export function reduceCanonicalRoomEvent(
         ...state,
         fullSequence: state.fullSequence ?? state.room.sequence,
         pendingPlayback:
-          playback.sequence > (state.pendingPlayback?.sequence ?? -1)
-            ? playback
-            : state.pendingPlayback,
+          newerPlayback(state.pendingPlayback, playback.sequence) ?? playback,
       };
     }
     return {
       fullSequence: state.fullSequence ?? state.room.sequence,
-      pendingPlayback: undefined,
+      pendingPlayback: newerPlayback(state.pendingPlayback, playback.sequence),
       room: {
         ...state.room,
         sequence: playback.sequence,

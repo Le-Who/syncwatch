@@ -86,7 +86,7 @@ it("reports new comments across source formats while leaving literal content alo
       "`;",
       "redis.eval(script, 0);",
     ].join("\n"),
-    "app/api/youtube/search/route.ts": [
+    "lib/youtube-worker.ts": [
       "const workerCode = `",
       '  const sample = "// literal";',
       "  // worker note",

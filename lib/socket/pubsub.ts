@@ -7,7 +7,7 @@ import {
 import { sanitizeRoom } from "../room-handler";
 import type { Participant } from "../types";
 
-export interface RoomEventSubscriber {
+interface RoomEventSubscriber {
   psubscribe(pattern: string): Promise<unknown> | unknown;
   on(
     event: "pmessage",

@@ -40,6 +40,12 @@ describe("media input parsing", () => {
     expect(expanded[99]).toBe("https://cdn.example/100.mp4");
   });
 
+  it("shares the 100 item cap across plain URLs and descending masks", () => {
+    const expanded = expandMediaInput(" , first, ${1-97}, , ${0--5}, last ");
+    expect(expanded).toHaveLength(100);
+    expect(expanded.slice(-3)).toEqual(["97", "0", "-1"]);
+  });
+
   it("leaves unsafe integer masks intact instead of generating duplicate URLs", () => {
     const input =
       "https://cdn.example/episode-${9007199254740992-9007199254740994}.mp4";
@@ -85,5 +91,21 @@ describe("media input parsing", () => {
     expect(
       extractStartPositionFromUrl(`https://youtu.be/abc?t=${"9".repeat(400)}`),
     ).toBe(0);
+  });
+
+  it.each([
+    ["2H03M04s", 7384],
+    ["2m", 120],
+    ["-1h2m", 0],
+    ["1.5s", 0],
+    ["9007199254740991", Number.MAX_SAFE_INTEGER],
+    ["9007199254740992", 0],
+    ["2501999792984h", 0],
+    ["10s20s", 0],
+    ["junk30m", 0],
+  ])("parses a complete start time %s", (value, seconds) => {
+    expect(extractStartPositionFromUrl("https://youtu.be/abc?t=" + value)).toBe(
+      seconds,
+    );
   });
 });

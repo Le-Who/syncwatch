@@ -38,8 +38,9 @@ function database(
   write: (state: { name: string }) => Promise<{ error: unknown }>,
 ) {
   return {
-    rpc: async (_name: string, args: { p_state: { name: string } }) =>
-      write(args.p_state),
+    rpc: (_name: string, args: { p_state: { name: string } }) => ({
+      abortSignal: () => write(args.p_state),
+    }),
   } as unknown as SupabaseClient;
 }
 
@@ -54,13 +55,13 @@ async function fixture(name = "Initial") {
   return room;
 }
 
-function workerTick(client: SupabaseClient) {
+function workerTick(client: SupabaseClient, now = 1_010_000) {
   const schedule = vi.spyOn(globalThis, "setInterval");
   const timer = startDbSyncWorker(client);
   if (timer) clearInterval(timer);
   const callback = schedule.mock.calls.at(-1)![0] as () => Promise<void>;
   schedule.mockRestore();
-  vi.setSystemTime(1_010_000);
+  vi.setSystemTime(now);
   return callback();
 }
 
@@ -89,6 +90,62 @@ describe.skipIf(!redis)("real Redis persistence queue acknowledgements", () => {
   });
   afterAll(async () => {
     await redis!.quit();
+  });
+
+  it("persists active rooms even when they never stay quiet for five seconds", async () => {
+    const room = await fixture();
+    const writes: string[] = [];
+    const client = database(async ({ name }) => {
+      writes.push(name);
+      return { error: null };
+    });
+    for (let second = 2; second <= 60; second += 2) {
+      const now = 1_000_000 + second * 1_000;
+      vi.setSystemTime(now);
+      room.name = String(second);
+      room.version++;
+      await setRedisRoom(room.id, room);
+      markRoomForSync(room.id);
+      if (second % 10 === 0) await workerTick(client, now);
+    }
+    expect(writes).toEqual(["10", "20", "30", "40", "50", "60"]);
+    expect(await redis!.zscore("pending_db_syncs", room.id)).toBeNull();
+  });
+
+  it("keeps a failed write deferred but retries despite continued activity", async () => {
+    const room = await fixture();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await workerTick(database(async () => ({ error: { code: "XX000" } })));
+    const writes: number[] = [];
+    const client = database(async () => {
+      writes.push(Date.now());
+      return { error: null };
+    });
+    for (let second = 12; second <= 80; second += 2) {
+      const now = 1_000_000 + second * 1_000;
+      vi.setSystemTime(now);
+      markRoomForSync(room.id);
+      if (second % 10 === 0) await workerTick(client, now);
+    }
+    expect(writes).toEqual([1_080_000]);
+    expect(await redis!.zscore("pending_db_syncs", room.id)).toBeNull();
+  });
+
+  it("lets older waiting rooms precede a repeatedly re-marked room", async () => {
+    const busy = await fixture("Busy");
+    const waiting = await fixture("Waiting");
+    await redis!.zadd(
+      "pending_db_syncs",
+      900_000,
+      busy.id,
+      910_000,
+      waiting.id,
+    );
+    markRoomForSync(busy.id);
+    expect(await redis!.zrange("pending_db_syncs", 0, -1)).toEqual([
+      waiting.id,
+      busy.id,
+    ]);
   });
 
   it("keeps same-millisecond marks distinct and preserves a future retry deadline", async () => {
@@ -188,7 +245,7 @@ describe.skipIf(!redis)("real Redis persistence queue acknowledgements", () => {
     release.resolve({ error: null });
     await working;
 
-    expect(await redis!.zscore("pending_db_syncs", room.id)).toBe("1010000");
+    expect(await redis!.zscore("pending_db_syncs", room.id)).toBe("1000001");
     expect(await redis!.get(`db_sync_lock:${room.id}`)).toBeNull();
     await flushDbSyncQueue(
       database(async (state) => {
@@ -217,8 +274,26 @@ describe.skipIf(!redis)("real Redis persistence queue acknowledgements", () => {
     release.resolve({ error: { code: "XX000" } });
     await working;
 
-    expect(await redis!.zscore("pending_db_syncs", room.id)).toBe("1010000");
+    expect(await redis!.zscore("pending_db_syncs", room.id)).toBe("1000001");
     expect(await redis!.get(`db_sync_lock:${room.id}`)).toBeNull();
+  });
+
+  it("preserves a replacement lease after an earlier worker finishes", async () => {
+    const room = await fixture();
+    const lock = `db_sync_lock:${room.id}`;
+    const entered = deferred<void>();
+    const release = deferred<{ error: unknown }>();
+    const working = workerTick(
+      database(async () => {
+        entered.resolve();
+        return release.promise;
+      }),
+    );
+    await entered.promise;
+    await redis!.set(lock, "new-owner", "PX", 10_000);
+    release.resolve({ error: null });
+    await working;
+    expect(await redis!.get(lock)).toBe("new-owner");
   });
 
   it("backs off the unchanged failing mark for one minute", async () => {

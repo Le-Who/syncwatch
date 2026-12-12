@@ -1,5 +1,5 @@
 /** @vitest-environment node */
-import type { SupabaseClient } from "@supabase/supabase-js";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import type { Redis } from "ioredis";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { roomWithParticipants } from "./helpers/room-fixtures";
@@ -8,7 +8,7 @@ class RedisTransport {
   pending = new Map<string, number>();
   rooms = new Map<string, string>();
   failedReads = new Set<string>();
-  locks = new Set<string>();
+  locks = new Map<string, string>();
 
   async zadd(_key: string, score: number, member: string) {
     this.pending.set(member, score);
@@ -25,12 +25,19 @@ class RedisTransport {
     score: string | number,
     retry?: number | string,
   ) {
+    if (key.startsWith("db_sync_lock:")) {
+      return this.locks.get(key) === member
+        ? Number(this.locks.delete(key))
+        : 0;
+    }
     if (keys !== 1 || key !== "pending_db_syncs")
       throw new Error("Unexpected Lua keys");
-    if (script.includes("math.max")) {
+    if (retry === undefined) {
+      const previous = this.pending.get(member);
+      const now = Number(score);
       this.pending.set(
         member,
-        Math.max(Number(score), (this.pending.get(member) ?? -Infinity) + 1),
+        previous === undefined ? now : Math.max(now - 10_000, previous + 1),
       );
       return 1;
     }
@@ -72,7 +79,7 @@ class RedisTransport {
     nx?: string,
   ) {
     if (nx && this.locks.has(key)) return null;
-    if (nx) this.locks.add(key);
+    if (nx) this.locks.set(key, value);
     else this.rooms.set(key, value);
     return "OK";
   }
@@ -107,21 +114,23 @@ beforeEach(async () => {
   failRpc = null;
   rpcCode = "08006";
   client = {
-    rpc: async (
+    rpc: (
       name: string,
       args: { p_state: { name: string; version: number } },
-    ) => {
-      if (name !== "sync_room_state") throw new Error("Unexpected RPC");
-      if (failRpc === "thrown")
-        throw { code: rpcCode, message: "RPC unavailable" };
-      if (failRpc === "returned")
-        return {
-          data: null,
-          error: { code: rpcCode, message: "RPC unavailable" },
-        };
-      snapshots.push(structuredClone(args.p_state));
-      return { data: null, error: null };
-    },
+    ) => ({
+      abortSignal: async () => {
+        if (name !== "sync_room_state") throw new Error("Unexpected RPC");
+        if (failRpc === "thrown")
+          throw { code: rpcCode, message: "RPC unavailable" };
+        if (failRpc === "returned")
+          return {
+            data: null,
+            error: { code: rpcCode, message: "RPC unavailable" },
+          };
+        snapshots.push(structuredClone(args.p_state));
+        return { data: null, error: null };
+      },
+    }),
   } as unknown as SupabaseClient;
 });
 
@@ -142,6 +151,75 @@ async function enqueue(id = "room-one", name = "First snapshot") {
 }
 
 describe("database sync queue failure recovery", () => {
+  it("aborts a stalled write before its lease expires so other rooms and retries proceed", async () => {
+    await enqueue();
+    const attempts: string[] = [];
+    let aborted = false;
+    const database = createClient("http://127.0.0.1", "fixture", {
+      auth: { persistSession: false },
+      global: {
+        fetch: async (_, init) => {
+          attempts.push(JSON.parse(String(init?.body)).p_state.name);
+          if (attempts.length > 1) return new Response(null, { status: 204 });
+          return new Promise<Response>((_, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              aborted = true;
+              reject(init.signal?.reason);
+            });
+          });
+        },
+      },
+    });
+    sync.startDbSyncWorker(database);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await enqueue("room-two", "Second snapshot");
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(attempts).toEqual(["First snapshot"]);
+    expect(aborted).toBe(true);
+    expect(redis.locks.size).toBe(0);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(attempts).toEqual(["First snapshot", "Second snapshot"]);
+    await vi.advanceTimersByTimeAsync(70_000);
+    expect(attempts).toEqual([
+      "First snapshot",
+      "Second snapshot",
+      "First snapshot",
+    ]);
+    expect(redis.pending.size).toBe(0);
+  });
+
+  it("flushes work claimed by an in-flight local worker if that write fails", async () => {
+    redisGlobal.redisClient = null;
+    await enqueue();
+    const release = Promise.withResolvers<{ error: { code: string } }>();
+    const blockedClient = {
+      rpc: () => ({ abortSignal: () => release.promise }),
+    } as unknown as SupabaseClient;
+    const timer = sync.startDbSyncWorker(blockedClient);
+    await vi.advanceTimersByTimeAsync(10_000);
+    if (timer) clearInterval(timer);
+    const flushing = sync.flushDbSyncQueue(client);
+    release.resolve({ error: { code: "08006" } });
+    await flushing;
+    expect(snapshots).toMatchObject([{ name: "First snapshot" }]);
+  });
+
+  it("does not release another worker's replacement lock after a slow RPC", async () => {
+    await enqueue();
+    const lock = "db_sync_lock:room-one";
+    const release = Promise.withResolvers<{ error: null }>();
+    const blockedClient = {
+      rpc: () => ({ abortSignal: () => release.promise }),
+    } as unknown as SupabaseClient;
+    sync.startDbSyncWorker(blockedClient);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(redis.locks.has(lock)).toBe(true);
+    redis.locks.set(lock, "other-worker");
+    release.resolve({ error: null });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(redis.locks.get(lock)).toBe("other-worker");
+  });
+
   it("retains a worker task after a failed room read and persists it after recovery", async () => {
     await enqueue();
     redis.failedReads.add("room_state:room-one");
@@ -153,6 +231,24 @@ describe("database sync queue failure recovery", () => {
     redis.failedReads.clear();
     await vi.advanceTimersByTimeAsync(10_000);
     expect(snapshots).toMatchObject([{ name: "First snapshot" }]);
+    expect(redis.pending.size).toBe(0);
+  });
+
+  it("persists the next room when a full batch of cache reads keeps failing", async () => {
+    for (let index = 0; index < 50; index++) {
+      const room = await enqueue(`failed-${index}`);
+      redis.failedReads.add(`room_state:${room.id}`);
+    }
+    sync.startDbSyncWorker(client);
+    await vi.advanceTimersByTimeAsync(1);
+    await enqueue("healthy", "Healthy snapshot");
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(snapshots).toMatchObject([{ name: "Healthy snapshot" }]);
+    expect(redis.pending.size).toBe(50);
+
+    redis.failedReads.clear();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(snapshots).toHaveLength(51);
     expect(redis.pending.size).toBe(0);
   });
 
@@ -274,11 +370,13 @@ describe("database sync queue failure recovery", () => {
     const started = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const blockedClient = {
-      rpc: async (name: string, args: unknown) => {
-        started.resolve();
-        await release.promise;
-        return client.rpc(name, args as any);
-      },
+      rpc: (name: string, args: unknown) => ({
+        abortSignal: async (signal: AbortSignal) => {
+          started.resolve();
+          await release.promise;
+          return client.rpc(name, args as any).abortSignal(signal);
+        },
+      }),
     } as unknown as SupabaseClient;
     const firstFlush = sync.flushDbSyncQueue(blockedClient);
     await started.promise;
@@ -303,11 +401,13 @@ describe("database sync queue failure recovery", () => {
       const started = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
       const blockedClient = {
-        rpc: async (name: string, args: unknown) => {
-          started.resolve();
-          await release.promise;
-          return client.rpc(name, args as any);
-        },
+        rpc: (name: string, args: unknown) => ({
+          abortSignal: async (signal: AbortSignal) => {
+            started.resolve();
+            await release.promise;
+            return client.rpc(name, args as any).abortSignal(signal);
+          },
+        }),
       } as unknown as SupabaseClient;
       let firstFlush: Promise<void> | undefined;
       if (mode === "worker") {
@@ -339,14 +439,16 @@ describe("database sync queue failure recovery", () => {
     const started = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const blockedClient = {
-      rpc: async () => {
-        started.resolve();
-        await release.promise;
-        return {
-          data: null,
-          error: { code: "08006", message: "RPC unavailable" },
-        };
-      },
+      rpc: () => ({
+        abortSignal: async () => {
+          started.resolve();
+          await release.promise;
+          return {
+            data: null,
+            error: { code: "08006", message: "RPC unavailable" },
+          };
+        },
+      }),
     } as unknown as SupabaseClient;
     sync.startDbSyncWorker(blockedClient);
     await vi.advanceTimersByTimeAsync(10_000);
@@ -364,7 +466,7 @@ describe("database sync queue failure recovery", () => {
 
   it("keeps a task when another worker holds its lock and persists after release", async () => {
     await enqueue();
-    redis.locks.add("db_sync_lock:room-one");
+    redis.locks.set("db_sync_lock:room-one", "other-worker");
     sync.startDbSyncWorker(client);
     await vi.advanceTimersByTimeAsync(10_000);
     expect(redis.pending.has("room-one")).toBe(true);

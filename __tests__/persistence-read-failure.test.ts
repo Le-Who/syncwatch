@@ -1,6 +1,6 @@
 /** @vitest-environment node */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { SupabaseClient } from "@supabase/supabase-js";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { loadRoomFromDB } from "../lib/db-sync";
 
 vi.mock("../lib/redis-rate-limit", () => ({ getRedisClient: () => null }));
@@ -15,15 +15,50 @@ afterEach(() => {
 function database(read: () => Promise<unknown>) {
   return {
     from: () => ({
-      select: () => ({ eq: () => ({ single: read, maybeSingle: read }) }),
+      select: () => ({
+        eq: () => ({ abortSignal: read }),
+      }),
     }),
   } as unknown as SupabaseClient;
 }
 
+function databaseResponse(status: number, body: string | null, range?: string) {
+  return createClient("http://127.0.0.1", "fixture", {
+    auth: { persistSession: false },
+    global: {
+      fetch: async () =>
+        new Response(body, {
+          status,
+          headers: range ? { "content-range": range } : {},
+        }),
+    },
+  });
+}
+
 describe("durable room absence versus read failures", () => {
   it("returns null for a confirmed absent row", async () => {
-    const db = database(async () => ({ data: null, error: null }));
+    const db = databaseResponse(200, "[]", "*/0");
     await expect(loadRoomFromDB("absent", db)).resolves.toBeNull();
+  });
+
+  it.each([
+    { status: 204, body: null },
+    { status: 404, body: "" },
+    { status: 404, body: "[]", range: "*/0" },
+    { status: 503, body: '{"details":"0 rows"}' },
+    { status: 200, body: "" },
+    { status: 200, body: "[]" },
+    { status: 200, body: "[]", range: "*/1" },
+    { status: 200, body: "[null]", range: "0-0/1" },
+    { status: 200, body: "[{},{}]", range: "0-1/2" },
+    {
+      status: 200,
+      body: '{"state":{"name":"Saved","playlist":[]}}',
+      range: "0-0/1",
+    },
+  ])("rejects ambiguous room response %j", async ({ status, body, range }) => {
+    const db = databaseResponse(status, body, range);
+    await expect(loadRoomFromDB("saved", db)).rejects.toBeDefined();
   });
 
   it("rejects database errors instead of reporting that the room is absent", async () => {
@@ -43,7 +78,7 @@ describe("durable room absence versus read failures", () => {
   it.each([null, [], "invalid", 17, {}].map((state) => ({ state })))(
     "rejects an existing row with unusable state $state",
     async ({ state }) => {
-      const db = database(async () => ({ data: { state }, error: null }));
+      const db = databaseResponse(200, JSON.stringify([{ state }]), "0-0/1");
       await expect(loadRoomFromDB("saved", db)).rejects.toThrow();
     },
   );

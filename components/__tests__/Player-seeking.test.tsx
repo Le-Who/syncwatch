@@ -130,7 +130,7 @@ function pressArrow(code: string, shiftKey = false) {
   fireEvent.keyDown(window, { code, key: code, shiftKey });
 }
 
-describe("Player keyboard seeks", () => {
+describe("Player seeking and queue preview", () => {
   beforeEach(() => {
     vi.useFakeTimers();
     vi.setSystemTime(10_000);
@@ -149,6 +149,46 @@ describe("Player keyboard seeks", () => {
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
+  });
+
+  it("rolls back a rejected local seek immediately without emitting another command", () => {
+    const { provider, state, rerender, sendCommand } = mountPlayer();
+    provider.position = 60;
+    state.occRollbackTick++;
+    rerender(<Player />);
+
+    expect(provider.position).toBe(20);
+    expect(sendCommand).not.toHaveBeenCalled();
+  });
+
+  it("does not offer an empty Up Next action at the end of a non-looping queue", () => {
+    mountPlayer({ position: 118, playing: true });
+    act(() => vi.advanceTimersByTime(1_000));
+    expect(screen.queryByText("Up Next")).not.toBeInTheDocument();
+  });
+
+  it("previews the pinned next item even after reordering the queue", () => {
+    const { state, rerender } = mountPlayer({ position: 118, playing: true });
+    const item = state.room.playlist[0];
+    state.room.playlist.push(
+      { ...item, id: "third", title: "Reordered video" },
+      { ...item, id: secondId, title: "Pinned video" },
+    );
+    state.room.nextMediaId = secondId;
+    state.room.settings.shuffle = true;
+    rerender(<Player />);
+    act(() => vi.advanceTimersByTime(1_000));
+    expect(screen.getByText("Pinned video")).toBeVisible();
+
+    state.room.nextMediaId = null;
+    rerender(<Player />);
+    expect(screen.getByText("Shuffled video")).toBeVisible();
+    state.room.shufflePlayedIds = ["third"];
+    rerender(<Player />);
+    expect(screen.getByText("Pinned video")).toBeVisible();
+    state.room.shufflePlayedIds.push(secondId);
+    rerender(<Player />);
+    expect(screen.queryByText("Up Next")).not.toBeInTheDocument();
   });
 
   it("seeks forward from the current time when provider duration is unknown", () => {

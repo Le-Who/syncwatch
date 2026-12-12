@@ -52,11 +52,49 @@ describe.skipIf(redisUrl === undefined)(
       return room;
     }
 
+    it("expires playback deduplication after 256 later commands even when the anchor stays put", async ({
+      onTestFinished,
+    }) => {
+      const room = fixture(onTestFinished);
+      const nonce = randomUUID();
+      room.playback.lastActionNonce = nonce;
+      room.processedCommandNonces = Array.from({ length: 256 }, () =>
+        randomUUID(),
+      );
+      await setRedisRoom(room.id, room);
+      const retry = () =>
+        executeFastMutation(
+          room.id,
+          "seek",
+          { ...playbackContext, nonce, position: 8 },
+          "p0",
+        );
+      await expect(retry()).resolves.toMatchObject({ success: true });
+      await expect(retry()).resolves.toMatchObject({
+        success: false,
+        error: "DUPLICATE",
+      });
+      const stored = await getRedisRoom(room.id);
+      expect(stored.processedCommandNonces).toHaveLength(256);
+      expect(stored.playback.basePosition).toBe(8);
+      expect(stored.sequence).toBe(room.sequence + 1);
+    });
+
     it("applies CAS once and preserves the winner against an outdated version", async ({
       onTestFinished,
     }) => {
       const room = fixture(onTestFinished);
-      await expect(setRedisRoomCAS(room.id, room, 0)).resolves.toBe(true);
+      await expect(
+        setRedisRoomCAS(room.id, { ...room, generation: undefined }, 0),
+      ).resolves.toBe(true);
+      const retired = {
+        ...room,
+        generation: "retired",
+        version: room.version + 1,
+      };
+      await expect(
+        setRedisRoomCAS(room.id, retired, room.version),
+      ).resolves.toBe(false);
       const winner = {
         ...room,
         version: room.version + 1,
@@ -113,6 +151,44 @@ describe.skipIf(redisUrl === undefined)(
         });
       } finally {
         evalSpy.mockRestore();
+      }
+    });
+
+    it("returns only the committed playback fields and never subtracts negative elapsed time", async ({
+      onTestFinished,
+    }) => {
+      const room = fixture(onTestFinished);
+      room.playback = {
+        ...room.playback,
+        status: "playing",
+        basePosition: 5,
+        baseTimestamp: Date.now() + 60_000,
+      };
+      room.name = "unrelated room metadata";
+      await setRedisRoom(room.id, room);
+      const spy = vi.spyOn(redis, "eval");
+      try {
+        const result = await executeFastMutation(
+          room.id,
+          "update_rate",
+          { ...playbackContext, rate: 2, nonce: randomUUID() },
+          "p0",
+          "compact",
+        );
+        expect(result).toMatchObject({
+          success: true,
+          state: { playback: { basePosition: 5, rate: 2 } },
+        });
+        const reply = JSON.parse(await spy.mock.results[0].value);
+        expect(reply).not.toHaveProperty("playlist");
+        expect(reply).not.toHaveProperty("participants");
+        expect(await getRedisRoom(room.id)).toMatchObject({
+          name: room.name,
+          participants: room.participants,
+          playback: { basePosition: 5, rate: 2 },
+        });
+      } finally {
+        spy.mockRestore();
       }
     });
 

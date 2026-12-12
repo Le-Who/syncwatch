@@ -10,6 +10,11 @@ correction, while YouTube caps the adjustment at three percent to limit
 perceptible speed changes. Twitch uses a lower hard-seek threshold, and recovery
 from a local stall can seek at a smaller drift than steady playback.
 
+Rate correction uses the same 0.25× to 4× range as the room. A narrower
+clamp could make a player that was already behind run even slower. When
+the player needs to move past an endpoint, the reconciler seeks instead.
+Rate changes treat a future timestamp as zero elapsed time on both backends.
+
 The scrubber samples progress outside React state so animation-frame updates
 avoid re-rendering the player. It updates the progress fill frequently and
 formats the visible time and accessibility value when the displayed second

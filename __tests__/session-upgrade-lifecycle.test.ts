@@ -123,6 +123,23 @@ describe("session upgrade command lifecycle", () => {
     vi.unstubAllEnvs();
   });
 
+  it("preserves both identities if the destination is at its connection limit", async () => {
+    stored.participants.account = {
+      ...stored.participants.fallback,
+      id: "account",
+      role: "viewer",
+      connectionIds: Array.from({ length: 32 }, (_, i) => "socket-" + i),
+    };
+    const before = structuredClone(stored);
+    const callback = vi.fn();
+    await handlers.command(await commandFor(), callback);
+    expect(callback).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "rejected" }),
+    );
+    expect(stored).toEqual(before);
+    expect(socket.data.participantId).toBe("fallback");
+  });
+
   it("ignores a non-function acknowledgement argument without rejecting the handler", async () => {
     socket.data.participantId = undefined;
     vi.spyOn(console, "error").mockImplementation(() => {});

@@ -6,10 +6,14 @@ import {
   type RoomCommand,
   type RoomCommandEnvelope,
 } from "./room-command-contract";
-import { getParticipantPermissions } from "./permissions";
-import { applySlowCommand, isFastCommand } from "./room-logic";
-import type { RoomRepository, PlaybackCommand } from "./room-repository";
-import type { RoomState } from "./types";
+import {
+  applySlowCommand,
+  canApplySlowCommand,
+  isFastCommand,
+} from "./room-logic";
+import type { PlaybackCommand, RoomCommit } from "./room-playback";
+import type { RoomRepository } from "./room-repository";
+import { recordRoomCommand, sanitizeRoom, type RoomState } from "./types";
 
 export interface RoomCommandContext {
   currentRoomId: string | null;
@@ -35,14 +39,12 @@ type Dependencies = {
   repository: RoomRepository;
   eventBus: RoomEventBus;
   now?: () => number;
-  schedulePersistence?: (room: RoomState) => void | Promise<void>;
+  schedulePersistence?: (room: RoomCommit) => void | Promise<void>;
   onPostCommitError?: (
     error: unknown,
     phase: "persistence" | "publication",
   ) => void;
 };
-
-const MAX_PROCESSED_NONCES = 256;
 
 function acknowledgement(
   nonce: string,
@@ -56,56 +58,6 @@ function acknowledgement(
     ...(code ? { code, message: COMMAND_REJECTION_MESSAGES[code] } : {}),
     ...(typeof roomSequence === "number" ? { roomSequence } : {}),
   };
-}
-
-function commandAllowed(
-  room: RoomState,
-  participantId: string,
-  command: RoomCommand,
-) {
-  const permissions = getParticipantPermissions(room, participantId);
-  switch (command.type) {
-    case "play":
-    case "pause":
-    case "seek":
-    case "buffering":
-    case "update_rate":
-    case "sync_correction":
-    case "next":
-    case "video_ended":
-    case "rewind":
-    case "flashback":
-    case "update_duration":
-      return permissions.canControlPlayback;
-    case "add_item":
-    case "add_items":
-    case "send_chat":
-    case "media_ready":
-    case "update_nickname":
-      return Boolean(room.participants[participantId]);
-    case "remove_item":
-    case "reorder_playlist":
-    case "set_media":
-    case "clear_playlist":
-    case "set_next_item":
-    case "toggle_item_temporary":
-    case "shuffle_playlist":
-      return permissions.canEditPlaylist;
-    case "update_settings":
-    case "update_room_name":
-      return permissions.canManageRoom;
-    case "update_role":
-    case "transfer_owner":
-    case "kick_participant":
-      return permissions.isOwner;
-    case "request_leader":
-    case "claim_host":
-      return Boolean(room.participants[participantId]);
-    case "release_leader":
-      return permissions.isLeader || permissions.isOwnerOrMod;
-    case "upgrade_session":
-      return false;
-  }
 }
 
 function commandValidationCode(
@@ -129,82 +81,48 @@ function commandValidationCode(
     return "STALE_MEDIA";
   }
 
-  if (command.type === "add_item") {
-    if (room.playlist.length >= 500) return "QUEUE_FULL";
-    if (room.playlist.some((item) => item.url === command.payload.url)) {
-      return "INVALID_COMMAND";
+  if (command.type === "add_item" && room.playlist.length >= 500)
+    return "QUEUE_FULL";
+  if (
+    command.type === "add_items" &&
+    room.playlist.length + command.payload.items.length > 500
+  ) {
+    const urls = new Set(room.playlist.map((item) => item.url));
+    for (const { url } of command.payload.items) {
+      if (urls.has(url)) return "INVALID_COMMAND";
+      urls.add(url);
     }
-  }
-
-  if (command.type === "add_items") {
-    const existingUrls = new Set(room.playlist.map((item) => item.url));
-    const submittedUrls = command.payload.items.map((item) => item.url);
-    const uniqueNewUrls = new Set(
-      submittedUrls.filter((url) => !existingUrls.has(url)),
-    );
-    if (uniqueNewUrls.size !== submittedUrls.length) return "INVALID_COMMAND";
-    if (room.playlist.length + uniqueNewUrls.size > 500) return "QUEUE_FULL";
+    return "QUEUE_FULL";
   }
 
   return null;
 }
 
-function sanitizeRoom(room: RoomState): RoomState {
-  const sanitized = structuredClone(room);
-  delete sanitized.processedCommandNonces;
-  for (const participant of Object.values(sanitized.participants)) {
-    delete participant.connectionIds;
-    delete participant.sessionToken;
-  }
-  return sanitized;
-}
-
-function rememberNonce(room: RoomState, nonce: string) {
-  room.processedCommandNonces = [
-    ...(room.processedCommandNonces ?? []).filter((value) => value !== nonce),
-    nonce,
-  ].slice(-MAX_PROCESSED_NONCES);
-}
-
 export class RoomCommandService {
-  private readonly repository: RoomRepository;
-  private readonly eventBus: RoomEventBus;
-  private readonly now: () => number;
-  private readonly schedulePersistence: (
-    room: RoomState,
-  ) => void | Promise<void>;
-  private readonly onPostCommitError: NonNullable<
-    Dependencies["onPostCommitError"]
-  >;
+  constructor(private readonly dependencies: Dependencies) {}
 
-  constructor(dependencies: Dependencies) {
-    this.repository = dependencies.repository;
-    this.eventBus = dependencies.eventBus;
-    this.now = dependencies.now ?? Date.now;
-    this.schedulePersistence = dependencies.schedulePersistence ?? (() => {});
-    this.onPostCommitError =
-      dependencies.onPostCommitError ??
-      ((error, phase) =>
-        console.error(`Room command ${phase} failed after commit`, error));
-  }
-
-  private async persistCommittedRoom(room: RoomState) {
-    try {
-      await this.schedulePersistence(room);
-    } catch (error) {
-      this.onPostCommitError(error, "persistence");
-    }
-  }
-
-  private async publishCommittedEvent(
-    roomId: string,
+  private async committed(
+    room: RoomCommit,
     event: Parameters<RoomEventBus["publish"]>[1],
+    nonce: string,
   ) {
+    const {
+      schedulePersistence,
+      eventBus,
+      onPostCommitError = (error, phase) =>
+        console.error(`Room command ${phase} failed after commit`, error),
+    } = this.dependencies;
     try {
-      await this.eventBus.publish(roomId, event);
+      await schedulePersistence?.(room);
     } catch (error) {
-      this.onPostCommitError(error, "publication");
+      onPostCommitError(error, "persistence");
     }
+    try {
+      await eventBus.publish(room.id, event);
+    } catch (error) {
+      onPostCommitError(error, "publication");
+    }
+    return acknowledgement(nonce, "applied", undefined, room.sequence);
   }
 
   async execute(
@@ -212,212 +130,119 @@ export class RoomCommandService {
     rawEnvelope: unknown,
   ): Promise<CommandAcknowledgement> {
     const parsed = roomCommandEnvelopeSchema.safeParse(rawEnvelope);
-    const fallbackNonce =
-      rawEnvelope && typeof rawEnvelope === "object" && "nonce" in rawEnvelope
-        ? String(rawEnvelope.nonce)
-        : "invalid";
     if (!parsed.success) {
-      return acknowledgement(fallbackNonce, "rejected", "INVALID_COMMAND");
-    }
-    const envelope = parsed.data as RoomCommandEnvelope;
-
-    if (!context.currentRoomId || !context.currentParticipantId) {
-      return acknowledgement(envelope.nonce, "rejected", "NOT_JOINED");
-    }
-    if (context.currentRoomId !== envelope.roomId) {
-      return acknowledgement(envelope.nonce, "rejected", "ROOM_MISMATCH");
-    }
-
-    const initialRoom = await this.repository.get(envelope.roomId);
-    if (!initialRoom) {
-      return acknowledgement(envelope.nonce, "rejected", "NOT_JOINED");
-    }
-    const actor = initialRoom.participants[context.currentParticipantId];
-    if (!actor) {
-      return acknowledgement(envelope.nonce, "rejected", "NOT_PARTICIPANT");
-    }
-    if (initialRoom.processedCommandNonces?.includes(envelope.nonce)) {
-      return acknowledgement(envelope.nonce, "ignored", "DUPLICATE");
-    }
-    if (!commandAllowed(initialRoom, actor.id, envelope.command)) {
-      return acknowledgement(envelope.nonce, "rejected", "NOT_PERMITTED");
-    }
-    const initialValidationCode = commandValidationCode(
-      initialRoom,
-      envelope.command,
-    );
-    if (initialValidationCode) {
-      const status =
-        initialValidationCode === "STALE_MEDIA" ? "ignored" : "rejected";
-      return acknowledgement(envelope.nonce, status, initialValidationCode);
+      const nonce =
+        rawEnvelope &&
+        typeof rawEnvelope === "object" &&
+        "nonce" in rawEnvelope &&
+        typeof rawEnvelope.nonce === "string"
+          ? rawEnvelope.nonce
+          : "invalid";
+      return acknowledgement(nonce, "rejected", "INVALID_COMMAND");
     }
 
-    if (isFastCommand(envelope.command.type)) {
-      const command: PlaybackCommand = {
-        ...envelope.command,
-        payload: { ...envelope.command.payload, nonce: envelope.nonce },
+    return this.executeValidated(context, parsed.data);
+  }
+
+  async executeValidated(
+    context: RoomCommandContext,
+    { roomId, nonce, command }: RoomCommandEnvelope,
+  ): Promise<CommandAcknowledgement> {
+    const { currentRoomId, currentParticipantId: participantId } = context;
+    if (!currentRoomId || !participantId)
+      return acknowledgement(nonce, "rejected", "NOT_JOINED");
+    if (currentRoomId !== roomId)
+      return acknowledgement(nonce, "rejected", "ROOM_MISMATCH");
+
+    const { repository, now = Date.now } = this.dependencies;
+    if (isFastCommand(command.type)) {
+      const playback = {
+        ...command,
+        payload: { ...command.payload, nonce },
       } as PlaybackCommand;
-      const result = await this.repository.mutatePlayback(
-        envelope.roomId,
-        command,
-        actor,
-      );
-      if (result.status !== "applied") {
-        return acknowledgement(
-          envelope.nonce,
-          result.status === "ignored" ? "ignored" : "rejected",
-          result.code,
-        );
-      }
-      await this.persistCommittedRoom(result.room);
-      await this.publishCommittedEvent(envelope.roomId, {
-        type: "playback_updated",
-        playback: result.playback,
-        serverTime: result.room.lastActivity,
+      const result = await repository.mutatePlayback(roomId, playback, {
+        id: participantId,
       });
-      return acknowledgement(
-        envelope.nonce,
-        "applied",
-        undefined,
-        result.room.sequence,
+      if (result.status !== "applied")
+        return acknowledgement(nonce, result.status, result.code);
+      return this.committed(
+        result.room,
+        {
+          type: "playback_updated",
+          playback: result.playback,
+          serverTime: result.room.lastActivity,
+        },
+        nonce,
       );
     }
 
-    type SlowMutationValue =
-      | { kind: "acknowledgement"; ack: CommandAcknowledgement }
-      | { kind: "commit"; serverTime: number };
-    const mutation = await this.repository.mutateRoom<SlowMutationValue>(
-      envelope.roomId,
-      async (room) => {
-        if (!room) {
-          return {
-            status: "return" as const,
-            value: {
-              kind: "acknowledgement" as const,
-              ack: acknowledgement(envelope.nonce, "rejected", "NOT_JOINED"),
-            },
-          };
-        }
-        const currentActor = room.participants[context.currentParticipantId!];
-        if (!currentActor) {
-          return {
-            status: "return" as const,
-            value: {
-              kind: "acknowledgement" as const,
-              ack: acknowledgement(
-                envelope.nonce,
-                "rejected",
-                "NOT_PARTICIPANT",
-              ),
-            },
-          };
-        }
-        if (room.processedCommandNonces?.includes(envelope.nonce)) {
-          return {
-            status: "return" as const,
-            value: {
-              kind: "acknowledgement" as const,
-              ack: acknowledgement(envelope.nonce, "ignored", "DUPLICATE"),
-            },
-          };
-        }
-        if (!commandAllowed(room, currentActor.id, envelope.command)) {
-          return {
-            status: "return" as const,
-            value: {
-              kind: "acknowledgement" as const,
-              ack: acknowledgement(envelope.nonce, "rejected", "NOT_PERMITTED"),
-            },
-          };
-        }
-        const validationCode = commandValidationCode(room, envelope.command);
-        if (validationCode) {
-          const status =
-            validationCode === "STALE_MEDIA" ? "ignored" : "rejected";
-          return {
-            status: "return" as const,
-            value: {
-              kind: "acknowledgement" as const,
-              ack: acknowledgement(envelope.nonce, status, validationCode),
-            },
-          };
-        }
+    const stop = (code: CommandRejectionCode) => ({
+      status: "return" as const,
+      value: acknowledgement(
+        nonce,
+        code === "DUPLICATE" || code === "STALE_MEDIA" ? "ignored" : "rejected",
+        code,
+      ),
+    });
+    const mutation = await repository.mutateRoom<CommandAcknowledgement | null>(
+      roomId,
+      (room) => {
+        if (!room) return stop("NOT_JOINED");
+        if (!Object.hasOwn(room.participants, participantId))
+          return stop("NOT_PARTICIPANT");
+        if (room.processedCommandNonces?.includes(nonce))
+          return stop("DUPLICATE");
+        if (!canApplySlowCommand(room, participantId, command.type))
+          return stop("NOT_PERMITTED");
+        const invalid = commandValidationCode(room, command);
+        if (invalid) return stop(invalid);
 
-        const next = structuredClone(room);
-        const serverTime = this.now();
+        const previousMedia = room.currentMediaId;
+        const previous = { ...room.playback };
+        const serverTime = now();
         const changed = applySlowCommand(
-          next,
-          envelope.command.type,
-          envelope.command.payload,
-          currentActor.id,
-          currentActor.nickname,
+          room,
+          command.type,
+          command.payload,
+          participantId,
+          room.participants[participantId].nickname,
           serverTime,
         );
-        if (!changed) {
-          return {
-            status: "return" as const,
-            value: {
-              kind: "acknowledgement" as const,
-              ack: acknowledgement(
-                envelope.nonce,
-                "rejected",
-                "INVALID_COMMAND",
-              ),
-            },
-          };
-        }
+        if (!changed) return stop("INVALID_COMMAND");
+
+        const switched = room.currentMediaId !== previousMedia;
+        const playback = room.playback;
         if (
-          next.currentMediaId !== room.currentMediaId ||
-          next.playback.status !== room.playback.status ||
-          next.playback.basePosition !== room.playback.basePosition ||
-          next.playback.baseTimestamp !== room.playback.baseTimestamp ||
-          next.playback.rate !== room.playback.rate
-        ) {
-          next.playback.updatedBy = currentActor.id;
-        }
+          switched ||
+          playback.status !== previous.status ||
+          playback.basePosition !== previous.basePosition ||
+          playback.baseTimestamp !== previous.baseTimestamp ||
+          playback.rate !== previous.rate
+        )
+          playback.updatedBy = participantId;
         if (
-          next.currentMediaId !== room.currentMediaId ||
-          envelope.command.type === "set_media" ||
-          envelope.command.type === "next" ||
-          envelope.command.type === "video_ended"
-        ) {
-          next.mediaRun = (room.mediaRun ?? 0) + 1;
-        }
-        next.version = room.version + 1;
-        next.sequence = room.sequence + 1;
-        next.lastActivity = serverTime;
-        rememberNonce(next, envelope.nonce);
-        return {
-          status: "commit" as const,
-          next,
-          value: { kind: "commit" as const, serverTime },
-        };
+          switched ||
+          command.type === "set_media" ||
+          command.type === "next" ||
+          command.type === "video_ended"
+        )
+          room.mediaRun = (room.mediaRun ?? 0) + 1;
+        recordRoomCommand(room, nonce, serverTime);
+        return { status: "commit", next: room, value: null };
       },
     );
 
-    if (mutation.status === "returned") {
-      return mutation.value.kind === "acknowledgement"
-        ? mutation.value.ack
-        : acknowledgement(envelope.nonce, "rejected", "INVALID_COMMAND");
-    }
-    if (mutation.status === "contended") {
-      return acknowledgement(envelope.nonce, "rejected", "CONTENTION");
-    }
-
-    await this.persistCommittedRoom(mutation.room);
-    await this.publishCommittedEvent(envelope.roomId, {
-      type: "room_state",
-      room: sanitizeRoom(mutation.room),
-      serverTime:
-        mutation.value.kind === "commit"
-          ? mutation.value.serverTime
-          : mutation.room.lastActivity,
-    });
-    return acknowledgement(
-      envelope.nonce,
-      "applied",
-      undefined,
-      mutation.room.sequence,
+    if (mutation.status === "contended")
+      return acknowledgement(nonce, "rejected", "CONTENTION");
+    if (mutation.status === "returned") return mutation.value!;
+    return this.committed(
+      mutation.room,
+      {
+        type: "room_state",
+        room: sanitizeRoom(mutation.room),
+        serverTime: mutation.room.lastActivity,
+      },
+      nonce,
     );
   }
 }

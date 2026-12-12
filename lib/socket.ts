@@ -22,7 +22,12 @@ export class RoomSocketService {
   private eventsBound = false;
   private activeRoomId: string | null = null;
   private snapshotRequest: { roomId: string; id: string } | null = null;
-  private joinRequest: { roomId: string; id: string } | null = null;
+  private joinRequest: {
+    roomId: string;
+    nickname: string;
+    participantId: string;
+    id?: string;
+  } | null = null;
   private sessionUpgrade: {
     roomId: string;
     sequence: number;
@@ -39,13 +44,18 @@ export class RoomSocketService {
   private latestParticipantId: string | null = null;
 
   private readonly handleConnect = () => {
-    this.emit("connected");
+    this.sendPendingJoin();
+    this.emit("connected", { joining: Boolean(this.joinRequest) });
     this.syncClock();
+  };
+
+  private readonly handleConnectError = (error: Error) => {
+    if (!this.socket?.active) this.emit("error", error);
   };
 
   private readonly handleDisconnect = () => {
     this.snapshotRequest = null;
-    this.joinRequest = null;
+    if (this.joinRequest) this.joinRequest.id = undefined;
     this.retireSessionUpgradeAttempt();
     this.emit("disconnected");
     if (this.pingInterval) clearInterval(this.pingInterval);
@@ -54,7 +64,7 @@ export class RoomSocketService {
   private readonly handleRoomState = (payload: any) => {
     if (payload.room?.id !== this.activeRoomId) return;
     const joined = Boolean(
-      this.joinRequest &&
+      this.joinRequest?.id &&
       this.joinRequest.roomId === payload.room.id &&
       this.joinRequest.id === payload.snapshotRequestId,
     );
@@ -64,6 +74,7 @@ export class RoomSocketService {
       this.snapshotRequest.roomId === payload.room.id &&
       this.snapshotRequest.id === payload.snapshotRequestId,
     );
+    if (payload.snapshotRequestId && !joined && !authoritativeRecovery) return;
     if (authoritativeRecovery) this.snapshotRequest = null;
     this.emitRoomEvent({
       type: "room_state",
@@ -217,50 +228,41 @@ export class RoomSocketService {
     return this.socket;
   }
 
-  private bindEvents() {
-    if (!this.socket || this.eventsBound) return;
+  private setEventsBound(bound: boolean) {
     const socket = this.socket;
-    socket.on("connect", this.handleConnect);
-    socket.on("disconnect", this.handleDisconnect);
-    socket.on("room_state", this.handleRoomState);
-    socket.on("playback_updated", this.handlePlaybackUpdated);
-    socket.on("participant_joined", this.handleParticipantJoined);
-    socket.on("participant_reconnected", this.handleParticipantReconnected);
-    socket.on("participant_disconnected", this.handleParticipantDisconnected);
-    socket.on("participant_left", this.handleParticipantLeft);
-    socket.on("participant_health", this.handleParticipantHealth);
-    socket.on("session_upgraded", this.handleSessionUpgraded);
-    socket.on("command_ack", this.handleCommandAcknowledgement);
-    socket.on("error", this.handleError);
-    this.eventsBound = true;
-  }
-
-  private unbindEvents() {
-    if (!this.socket || !this.eventsBound) return;
-    const socket = this.socket;
-    socket.off("connect", this.handleConnect);
-    socket.off("disconnect", this.handleDisconnect);
-    socket.off("room_state", this.handleRoomState);
-    socket.off("playback_updated", this.handlePlaybackUpdated);
-    socket.off("participant_joined", this.handleParticipantJoined);
-    socket.off("participant_reconnected", this.handleParticipantReconnected);
-    socket.off("participant_disconnected", this.handleParticipantDisconnected);
-    socket.off("participant_left", this.handleParticipantLeft);
-    socket.off("participant_health", this.handleParticipantHealth);
-    socket.off("session_upgraded", this.handleSessionUpgraded);
-    socket.off("command_ack", this.handleCommandAcknowledgement);
-    socket.off("error", this.handleError);
-    this.eventsBound = false;
+    if (!socket || this.eventsBound === bound) return;
+    const method = bound ? "on" : "off";
+    socket[method]("connect", this.handleConnect);
+    socket[method]("connect_error", this.handleConnectError);
+    socket[method]("disconnect", this.handleDisconnect);
+    socket[method]("room_state", this.handleRoomState);
+    socket[method]("playback_updated", this.handlePlaybackUpdated);
+    socket[method]("participant_joined", this.handleParticipantJoined);
+    socket[method](
+      "participant_reconnected",
+      this.handleParticipantReconnected,
+    );
+    socket[method](
+      "participant_disconnected",
+      this.handleParticipantDisconnected,
+    );
+    socket[method]("participant_left", this.handleParticipantLeft);
+    socket[method]("participant_health", this.handleParticipantHealth);
+    socket[method]("session_upgraded", this.handleSessionUpgraded);
+    socket[method]("command_ack", this.handleCommandAcknowledgement);
+    socket[method]("error", this.handleError);
+    this.eventsBound = bound;
   }
 
   public connect(roomId: string, nickname: string, pId: string) {
     this.latestParticipantId = pId;
     const socket = this.getSocket();
-    this.bindEvents();
+    this.setEventsBound(true);
+    this.joinRoom(roomId, nickname, pId);
     if (!socket.connected) {
       socket.connect();
+      this.sendPendingJoin();
     }
-    this.joinRoom(roomId, nickname, pId);
   }
 
   public joinRoom(roomId: string, nickname: string, participantId: string) {
@@ -273,13 +275,21 @@ export class RoomSocketService {
       this.retireSessionUpgradeAttempt();
     }
     this.activeRoomId = roomId;
-    this.snapshotRequest = { roomId, id: crypto.randomUUID() };
-    this.joinRequest = this.snapshotRequest;
+    this.joinRequest = { roomId, nickname, participantId };
+    this.sendPendingJoin();
+  }
+
+  private sendPendingJoin() {
+    const request = this.joinRequest;
+    if (!request || request.id || !this.socket?.connected) return;
+    const { roomId, nickname, participantId } = request;
+    request.id = crypto.randomUUID();
+    this.snapshotRequest = { roomId, id: request.id };
     this.socket.emit("join_room", {
       roomId,
       nickname,
       participantId,
-      snapshotRequestId: this.snapshotRequest.id,
+      snapshotRequestId: request.id,
     });
   }
 
@@ -300,7 +310,7 @@ export class RoomSocketService {
     this.commandQueue = [];
     this.lastCommand = null;
     if (this.socket) {
-      this.unbindEvents();
+      this.setEventsBound(false);
       this.socket.disconnect();
     }
     if (this.pingInterval) clearTimeout(this.pingInterval);

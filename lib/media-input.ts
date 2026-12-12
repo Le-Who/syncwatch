@@ -2,33 +2,26 @@ const NUMERIC_MASK = /\$\{(-?\d+)-(-?\d+)}/;
 const MAX_MASK_EXPANSION = 100;
 
 export function expandMediaInput(input: string): string[] {
-  return input
-    .split(/\s*,\s*/)
-    .map((part) => part.trim())
-    .filter(Boolean)
-    .flatMap(expandNumericMask)
-    .slice(0, MAX_MASK_EXPANSION);
-}
+  const urls: string[] = [];
+  for (const [part] of input.matchAll(/[^,]+/g)) {
+    const value = part.trim();
+    if (!value) continue;
 
-function expandNumericMask(value: string): string[] {
-  const match = NUMERIC_MASK.exec(value);
-  if (!match) return [value];
-
-  const start = Number(match[1]);
-  const end = Number(match[2]);
-  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end))
-    return [value];
-
-  const direction = end >= start ? 1 : -1;
-  const count = Math.min(Math.abs(end - start) + 1, MAX_MASK_EXPANSION);
-  const expanded: string[] = [];
-
-  for (let index = 0; index < count; index++) {
-    const current = start + index * direction;
-    expanded.push(value.replace(NUMERIC_MASK, String(current)));
+    const match = NUMERIC_MASK.exec(value);
+    const start = Number(match?.[1]);
+    const end = Number(match?.[2]);
+    if (!match || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)) {
+      urls.push(value);
+    } else {
+      const step = start <= end ? 1 : -1;
+      for (let n = start; urls.length < MAX_MASK_EXPANSION; n += step) {
+        urls.push(value.replace(match[0], String(n)));
+        if (n === end) break;
+      }
+    }
+    if (urls.length === MAX_MASK_EXPANSION) break;
   }
-
-  return expanded;
+  return urls;
 }
 
 export function extractYouTubePlaylistId(url: string): string | null {
@@ -60,19 +53,9 @@ export function extractStartPositionFromUrl(url: string): number {
 }
 
 function parseTimecode(raw: string): number {
-  if (/^\d+$/.test(raw)) {
-    const seconds = Number(raw);
-    return Number.isFinite(seconds) ? seconds : 0;
-  }
-
-  const hours = /(\d+)h/i.exec(raw)?.[1];
-  const minutes = /(\d+)m/i.exec(raw)?.[1];
-  const seconds = /(\d+)s/i.exec(raw)?.[1];
-
-  const total =
-    Number(hours || 0) * 3600 +
-    Number(minutes || 0) * 60 +
-    Number(seconds || 0);
-
-  return Number.isFinite(total) ? total : 0;
+  const match = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?$/i.exec(raw);
+  if (!match) return 0;
+  const [, hours = "0", minutes = "0", seconds = "0"] = match;
+  const total = Number(hours) * 3600 + Number(minutes) * 60 + Number(seconds);
+  return Number.isSafeInteger(total) ? total : 0;
 }

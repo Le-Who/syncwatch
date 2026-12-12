@@ -1,63 +1,29 @@
 "use client";
 
-import { useState, useEffect } from "react";
-import { formatTime } from "@/lib/utils";
+import { useEffect, useState, type ReactNode } from "react";
+import { useStore } from "@/lib/store";
 
 interface LivePositionProps {
-  basePosition: number;
-  baseTimestamp: number;
-  rate: number;
-  isPlaying: boolean;
   duration: number;
+  children: (position: number) => ReactNode;
 }
 
-function computePosition(
-  basePosition: number,
-  baseTimestamp: number,
-  rate: number,
-  isPlaying: boolean,
-): number {
-  if (!isPlaying) return basePosition;
-  const elapsed = (Date.now() - baseTimestamp) / 1000;
-  return basePosition + elapsed * rate;
-}
-
-export function LivePosition({
-  basePosition,
-  baseTimestamp,
-  rate,
-  isPlaying,
-  duration,
-}: LivePositionProps) {
-  const [currentPos, setCurrentPos] = useState(() =>
-    computePosition(basePosition, baseTimestamp, rate, isPlaying),
-  );
+export function LivePosition({ duration, children }: LivePositionProps) {
+  const playback = useStore((state) => state.room?.playback);
+  const offset = useStore((state) => state.serverClockOffset);
+  const playing = playback?.status === "playing";
+  const [now, setNow] = useState(Date.now);
 
   useEffect(() => {
-    const update = () =>
-      setCurrentPos(
-        computePosition(basePosition, baseTimestamp, rate, isPlaying),
-      );
+    if (!playing) return;
+    const interval = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(interval);
+  }, [playing]);
 
-    const immediate = setTimeout(update, 0);
-
-    if (!isPlaying) {
-      return () => clearTimeout(immediate);
-    }
-
-    const interval = setInterval(update, 1000);
-
-    return () => {
-      clearTimeout(immediate);
-      clearInterval(interval);
-    };
-  }, [isPlaying, basePosition, baseTimestamp, rate]);
-
-  const displayPos = Math.min(currentPos, duration);
-
-  return (
-    <span className="text-theme-accent/80">
-      {formatTime(displayPos)} / {formatTime(duration)}
-    </span>
-  );
+  if (!playback) return null;
+  const elapsed = playing
+    ? Math.max(0, now + offset - playback.baseTimestamp) / 1000
+    : 0;
+  const position = playback.basePosition + elapsed * playback.rate;
+  return children(Math.max(0, Math.min(position, duration)));
 }

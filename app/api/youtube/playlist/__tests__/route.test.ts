@@ -1,9 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { GET } from "../route";
-import yts from "yt-search";
+import { runYoutubeWorker } from "@/lib/youtube-worker";
 import { checkRedisRateLimit } from "@/lib/redis-rate-limit";
 
-vi.mock("yt-search");
+vi.mock("@/lib/youtube-worker");
 
 vi.mock("@/lib/redis-rate-limit", () => ({
   checkRedisRateLimit: vi.fn().mockReturnValue(true),
@@ -46,7 +46,7 @@ describe("GET /api/youtube/playlist", () => {
       ],
     };
 
-    vi.mocked(yts).mockResolvedValue(mockYtsResponse as any);
+    vi.mocked(runYoutubeWorker).mockResolvedValue(mockYtsResponse as any);
 
     const req = createRequest(
       "http://localhost:3000/api/youtube/playlist?listId=PL12345",
@@ -61,6 +61,7 @@ describe("GET /api/youtube/playlist", () => {
     );
     const data = await response.json();
 
+    expect(runYoutubeWorker).toHaveBeenCalledWith({ listId: "PL12345" });
     expect(data.title).toBe("My Awesome Playlist");
     expect(data.videos).toHaveLength(2);
 
@@ -79,11 +80,29 @@ describe("GET /api/youtube/playlist", () => {
     });
   });
 
+  it("preserves the first occurrence of each playable video in order", async () => {
+    vi.mocked(runYoutubeWorker).mockResolvedValue({
+      title: "Mixed",
+      videos: [
+        { title: "First", videoId: "first" },
+        { title: "Unavailable" },
+        { title: "Second", videoId: "second" },
+        { title: "Repeated", videoId: "first" },
+      ],
+    });
+    const response = await GET(
+      createRequest("http://localhost/api/youtube/playlist?listId=PLmixed"),
+    );
+    expect(
+      (await response.json()).videos.map((v: { title: string }) => v.title),
+    ).toEqual(["First", "Second"]);
+  });
+
   it("should handle completely missing playlist title gracefully", async () => {
     const mockYtsResponse = {
       videos: [],
     };
-    vi.mocked(yts).mockResolvedValue(mockYtsResponse as any);
+    vi.mocked(runYoutubeWorker).mockResolvedValue(mockYtsResponse as any);
 
     const req = createRequest(
       "http://localhost:3000/api/youtube/playlist?listId=PL12345",
@@ -95,8 +114,45 @@ describe("GET /api/youtube/playlist", () => {
     expect(data.title).toBe("Unknown Playlist");
   });
 
+  it("excludes recommendations explicitly linked to another playlist", async () => {
+    vi.mocked(runYoutubeWorker).mockRejectedValue(new Error("offline"));
+    const data = {
+      contents: [
+        { playlistVideoRenderer: { videoId: "keep", title: "Mine" } },
+        {
+          lockupViewModel: {
+            contentId: "other",
+            rendererContext: {
+              commandContext: {
+                onTap: {
+                  innertubeCommand: {
+                    watchEndpoint: { playlistId: "PLOther" },
+                  },
+                },
+              },
+            },
+          },
+        },
+      ],
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValue(
+          new Response(`var ytInitialData = ${JSON.stringify(data)};`),
+        ),
+    );
+    const response = await GET(
+      createRequest("http://localhost/api/youtube/playlist?listId=PLmine"),
+    );
+    expect((await response.json()).videos).toEqual([
+      expect.objectContaining({ title: "Mine" }),
+    ]);
+  });
+
   it("should fall back to parsing YouTube playlist HTML if yt-search throws an error", async () => {
-    vi.mocked(yts).mockRejectedValue(new Error("yts crashed"));
+    vi.mocked(runYoutubeWorker).mockRejectedValue(new Error("yts crashed"));
     vi.stubGlobal(
       "fetch",
       vi.fn().mockResolvedValue(

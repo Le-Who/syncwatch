@@ -1,6 +1,6 @@
 import { renderHook, act } from "@testing-library/react";
 import { useStore, useSettingsStore } from "../store";
-import { roomSocketService } from "../socket";
+import { RoomSocketService, roomSocketService } from "../socket";
 import { vi, describe, beforeEach, it, expect } from "vitest";
 import { randomUUID } from "node:crypto";
 import {
@@ -60,8 +60,9 @@ vi.mock("socket.io-client", () => ({
   io: vi.fn(() => socketDouble),
 }));
 
-vi.mock("../socket", () => {
+vi.mock("../socket", async (importOriginal) => {
   return {
+    ...(await importOriginal<typeof import("../socket")>()),
     roomSocketService: {
       connect: vi.fn(),
       disconnect: vi.fn(),
@@ -460,9 +461,7 @@ describe("useStore", () => {
   });
 
   it("delivers one room event after connect, disconnect, and reconnect", async () => {
-    const actual =
-      await vi.importActual<typeof import("../socket")>("../socket");
-    const service = new actual.RoomSocketService();
+    const service = new RoomSocketService();
     const onRoomEvent = vi.fn();
     service.onRoomEvent(onRoomEvent);
 
@@ -488,9 +487,7 @@ describe("useStore", () => {
   });
 
   it("correlates client command envelopes with command acknowledgements", async () => {
-    const actual =
-      await vi.importActual<typeof import("../socket")>("../socket");
-    const service = new actual.RoomSocketService();
+    const service = new RoomSocketService();
     const onAcknowledgement = vi.fn();
     service.on("command_ack", onAcknowledgement);
     service.connect("room-a", "Friend", "p0");
@@ -521,9 +518,7 @@ describe("useStore", () => {
   });
 
   it("requests an authoritative room snapshot without joining or sending a command", async () => {
-    const actual =
-      await vi.importActual<typeof import("../socket")>("../socket");
-    const service = new actual.RoomSocketService();
+    const service = new RoomSocketService();
     service.connect("room-a", "Friend", "p0");
     socketDouble.emit.mockClear();
 
@@ -537,9 +532,7 @@ describe("useStore", () => {
   });
 
   it("sends participant health outside the canonical command channel", async () => {
-    const actual =
-      await vi.importActual<typeof import("../socket")>("../socket");
-    const service = new actual.RoomSocketService();
+    const service = new RoomSocketService();
     service.connect("room-a", "Friend", "p0");
     socketDouble.emit.mockClear();
 
@@ -555,9 +548,7 @@ describe("useStore", () => {
   });
 
   it("round-trips the player's pending nonce through the command envelope and compact playback acknowledgement", async () => {
-    const actualSocket =
-      await vi.importActual<typeof import("../socket")>("../socket");
-    const client = new actualSocket.RoomSocketService();
+    const client = new RoomSocketService();
     const intentManager = new PlaybackIntentManager();
     const room = roomWithParticipants(2);
     const serverEvents: any[] = [];

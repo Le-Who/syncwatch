@@ -78,7 +78,7 @@ function scriptRanges(file, text) {
     if (script) scripts.set(script, scan);
   }
   const worker = initializers.get("workerCode");
-  if (file === "app/api/youtube/search/route.ts" && worker) {
+  if (file === "lib/youtube-worker.ts" && worker) {
     scripts.set(worker, (body) => scriptRanges("worker.mjs", body));
   }
   for (const [script, scan] of scripts) {

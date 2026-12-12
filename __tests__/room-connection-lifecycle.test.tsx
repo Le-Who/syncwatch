@@ -11,7 +11,10 @@ import { useStore } from "../lib/store";
 import { roomSocketService } from "../lib/socket";
 import { roomWithParticipants } from "./helpers/room-fixtures";
 
-const boundary = vi.hoisted(() => ({ props: null as any }));
+const boundary = vi.hoisted(() => ({
+  props: null as any,
+  listeners: new Map<string, (...args: any[]) => void>(),
+}));
 vi.mock("next/navigation", () => ({ useParams: () => ({ id: "room-test" }) }));
 vi.mock("next/link", () => ({
   default: ({ children, ...props }: any) => <a {...props}>{children}</a>,
@@ -42,7 +45,7 @@ vi.mock("motion/react", () => {
   };
 });
 vi.mock("../lib/socket", () => {
-  const listeners = new Map<string, (...args: any[]) => void>();
+  const { listeners } = boundary;
   return {
     roomSocketService: {
       on: (name: string, listener: (...args: any[]) => void) =>
@@ -171,6 +174,35 @@ it("returns to the join form after an HTTP auth error and allows a successful re
   expect(
     screen.getByRole("button", { name: "Room settings" }),
   ).toBeInTheDocument();
+});
+
+it("offers retry with the same nickname after the server rejects the initial join", async () => {
+  useStore.getState().disconnect();
+  render(<RoomPage />);
+  const submit = () =>
+    fireEvent.click(screen.getByRole("button", { name: /join room/i }));
+  await act(async () => {
+    submit();
+  });
+  expect(screen.getByText("Connecting to room...")).toBeVisible();
+  act(() => {
+    boundary.listeners.get("connected")!();
+    boundary.listeners.get("error")!({ message: "Too many join requests" });
+  });
+  expect(screen.getByRole("alert")).toHaveTextContent("Too many join requests");
+  expect(screen.getByRole("textbox", { name: "Your name" })).toHaveValue(
+    "Alice",
+  );
+  expect(useStore.getState().isConnected).toBe(false);
+  await act(async () => {
+    submit();
+  });
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(roomSocketService.connect).toHaveBeenCalledTimes(2);
+  act(() =>
+    useStore.setState({ room: roomWithParticipants(1), isConnected: true }),
+  );
+  expect(screen.getByRole("button", { name: "Room settings" })).toBeVisible();
 });
 
 it("sleeps with the transport closed, retains the room, and wakes using current identity", async () => {

@@ -31,6 +31,20 @@ vi.mock("../lib/redis-rate-limit", () => ({
 }));
 
 vi.mock("../lib/redis-actor", () => ({
+  mutateLocalPlayback: async (
+    id: string,
+    command: any,
+    actor: string,
+    now: number,
+  ) => {
+    const { applyPlayback } = await import("../lib/room-playback");
+    return applyPlayback(
+      await redisActor.getRedisRoom(id),
+      command,
+      actor,
+      now,
+    );
+  },
   getRedisRoom: vi.fn(),
   setRedisRoomCAS: vi.fn(),
   pubClient: vi.fn().mockReturnValue(null),
@@ -116,7 +130,11 @@ describe("Room Handler Security & Auth Boundary", () => {
     vi.restoreAllMocks();
   });
 
-  const upgradeToken = (participantId: string, nickname: string, roomId: string) =>
+  const upgradeToken = (
+    participantId: string,
+    nickname: string,
+    roomId: string,
+  ) =>
     issueUpgradeToken(
       participantId,
       roomId,
@@ -276,7 +294,9 @@ describe("Room Handler Security & Auth Boundary", () => {
     await socketEventHandlers.command({
       roomId,
       type: "upgrade_session",
-      payload: { token: await upgradeToken(accountId, "Signed Account", roomId) },
+      payload: {
+        token: await upgradeToken(accountId, "Signed Account", roomId),
+      },
       sequence: 2,
     });
 
@@ -353,7 +373,9 @@ describe("Room Handler Security & Auth Boundary", () => {
     await socketEventHandlers.command({
       roomId,
       type: "upgrade_session",
-      payload: { token: await upgradeToken(targetId, "Committed Target", roomId) },
+      payload: {
+        token: await upgradeToken(targetId, "Committed Target", roomId),
+      },
       sequence: 2,
     });
 
@@ -450,7 +472,9 @@ describe("Room Handler Security & Auth Boundary", () => {
     await socketEventHandlers.command({
       roomId,
       type: "upgrade_session",
-      payload: { token: await upgradeToken(targetId, "Committed Target", roomId) },
+      payload: {
+        token: await upgradeToken(targetId, "Committed Target", roomId),
+      },
       sequence: 2,
     });
 
@@ -511,7 +535,9 @@ describe("Room Handler Security & Auth Boundary", () => {
     await socketEventHandlers.command({
       roomId,
       type: "upgrade_session",
-      payload: { token: await upgradeToken(targetId, "Never Committed", roomId) },
+      payload: {
+        token: await upgradeToken(targetId, "Never Committed", roomId),
+      },
       sequence: 2,
     });
 

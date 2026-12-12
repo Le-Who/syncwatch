@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef } from "react";
 import { usePlayerEvents } from "../../hooks/usePlayerEvents";
 
 export type PlayerEventHandlers = ReturnType<typeof usePlayerEvents>;
-export type PlayerEventHarnessOptions = Parameters<typeof usePlayerEvents>[0];
+type PlayerEventHarnessOptions = Parameters<typeof usePlayerEvents>[0];
 
 export function PlayerTestHarness({
   options,

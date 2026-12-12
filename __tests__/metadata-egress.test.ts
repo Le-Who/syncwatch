@@ -95,6 +95,14 @@ it("pins the checked public address into the actual HTTP lookup and keeps hostna
   expect(pinned).toBe("8.8.8.8");
   expect(dns.lookup).toHaveBeenCalledTimes(1);
 });
+it("trims a trailing provider without changing interior title spacing", async () => {
+  const title = "Season" + " ".repeat(8_000) + "3 - Twitch Live";
+  body = "<title> " + title + "    -  YouTube   </title>";
+  expect(await (await get("https://example.com/video")).json()).toEqual({
+    title,
+  });
+});
+
 it("does not follow a public-to-private redirect", async () => {
   status = 302;
   body = "";

@@ -12,7 +12,7 @@ const HEALTH_TELEMETRY_INTERVAL_MS = 1_000;
 const LONG_STALL_MS = 2_000;
 const RECOVERY_HARD_SEEK_DRIFT = 0.25;
 
-export type PlaybackRecoveryMode =
+type PlaybackRecoveryMode =
   | "none"
   | "long-stall"
   | "reconnect"
@@ -187,7 +187,7 @@ export class PlaybackHealthController {
   }
 }
 
-export type PlaybackReconciliationInput = {
+type PlaybackReconciliationInput = {
   now: number;
   serverClockOffset: number;
   currentPosition: number;
@@ -199,7 +199,7 @@ export type PlaybackReconciliationInput = {
   previouslyAdjusting: boolean;
 };
 
-export type PlaybackReconciliationDecision = {
+type PlaybackReconciliationDecision = {
   kind: "waiting" | "steady" | "rate-nudge" | "hard-seek";
   targetPosition: number;
   drift: number;
@@ -357,7 +357,7 @@ export class PlaybackCoordinator {
     }
 
     const normalizedProvider = input.provider?.toLowerCase() ?? "";
-    const { rate, isAdjusting } = calculatePlaybackRate(
+    const { rate, isAdjusting, saturated } = calculatePlaybackRate(
       drift,
       input.currentPosition,
       targetPosition,
@@ -368,7 +368,7 @@ export class PlaybackCoordinator {
       input.previouslyAdjusting,
     );
     return {
-      kind: isAdjusting ? "rate-nudge" : "steady",
+      kind: saturated ? "hard-seek" : isAdjusting ? "rate-nudge" : "steady",
       targetPosition,
       drift,
       playbackRate: rate,

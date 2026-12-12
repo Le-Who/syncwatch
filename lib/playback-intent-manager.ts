@@ -1,7 +1,7 @@
 import type { CommandAcknowledgement } from "./room-command-contract";
 
-export type PlaybackIntentCompletion = "playback_update" | "command_ack";
-export type PlaybackIntentBaseline = {
+type PlaybackIntentCompletion = "playback_update" | "command_ack";
+type PlaybackIntentBaseline = {
   sequence: number;
   mediaId: string | null;
 };

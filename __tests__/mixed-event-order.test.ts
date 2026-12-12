@@ -10,6 +10,29 @@ import type { RoomEvent } from "../lib/room-events";
 import { roomWithParticipants } from "./helpers/room-fixtures";
 
 describe("two-node mixed full and compact delivery", () => {
+  it("keeps the newest presence snapshot when playback sequence ties", () => {
+    const earlier = roomWithParticipants(1);
+    const latest = {
+      ...earlier,
+      version: earlier.version + 1,
+      participants: roomWithParticipants(2).participants,
+    };
+    const state = { room: latest, deliveryVersion: 3 };
+    const delayed = {
+      type: "room_state" as const,
+      room: earlier,
+      serverTime: 12,
+    };
+    expect(reduceCanonicalRoomEvent(state, delayed)).toBe(state);
+    const replay = reduceCanonicalRoomEvent(state, {
+      ...delayed,
+      room: latest,
+      authoritativeRecovery: true,
+    });
+    expect(replay.room.participants.p1).toBeDefined();
+    expect(replay.deliveryVersion).toBe(4);
+  });
+
   it("does not mark delayed metadata as fresh canonical playback after reconnect", () => {
     const room = roomWithParticipants(1);
     room.sequence = 7;
@@ -25,7 +48,7 @@ describe("two-node mixed full and compact delivery", () => {
     expect(result.deliveryVersion).toBe(10);
   });
   for (const switchMedia of [false, true])
-    it(`converges after compact overtakes ${switchMedia ? "media switch" : "rename"}`, async () => {
+    it(`converges after compact overtakes seek and ${switchMedia ? "media switch" : "rename"}`, async () => {
       const room = roomWithParticipants(5);
       const a = "00000000-0000-4000-8000-000000000001";
       const b = "00000000-0000-4000-8000-000000000002";
@@ -59,6 +82,11 @@ describe("two-node mixed full and compact delivery", () => {
           clientSequence: 1,
           command: { type, payload },
         });
+      await send(aService, "seek", {
+        position: 8,
+        roomGeneration: "legacy",
+        mediaRun: 0,
+      });
       await send(aService, "update_room_name", { name: "Updated name" });
       if (switchMedia) await send(aService, "set_media", { itemId: b });
       await send(bService, "play", {
@@ -74,6 +102,6 @@ describe("two-node mixed full and compact delivery", () => {
         status: "playing",
         basePosition: 42,
       });
-      expect(consumer.room.sequence).toBe(switchMedia ? 4 : 3);
+      expect(consumer.room.sequence).toBe(switchMedia ? 5 : 4);
     });
 });

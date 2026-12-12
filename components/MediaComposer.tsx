@@ -18,6 +18,8 @@ import {
   MediaSeed,
 } from "@/lib/media-compose";
 
+type SearchVideo = MediaSeed & { url: string };
+
 interface MediaComposerProps {
   sendCommand: (type: string, payload: any) => void;
   canSubmit: boolean;
@@ -41,7 +43,7 @@ export function MediaComposer({
   const [insertMode, setInsertMode] = useState<MediaInsertMode>("end");
   const [isAdding, setIsAdding] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [searchResults, setSearchResults] = useState<any[]>([]);
+  const [searchResults, setSearchResults] = useState<SearchVideo[]>([]);
   const [isSearching, setIsSearching] = useState(false);
   const [showDropdown, setShowDropdown] = useState(false);
 
@@ -56,31 +58,36 @@ export function MediaComposer({
 
   useEffect(() => {
     const query = trimmedValue;
-    if (!query || isUrlInput) {
-      setSearchResults([]);
-      setShowDropdown(false);
-      return;
-    }
+    setSearchResults([]);
+    setIsSearching(false);
+    if (!query || isUrlInput) return;
 
+    const controller = new AbortController();
+    const { signal } = controller;
     const timer = setTimeout(async () => {
       setIsSearching(true);
       try {
         const response = await fetch(
           `/api/youtube/search?q=${encodeURIComponent(query)}`,
+          { signal },
         );
         if (response.ok) {
           const data = await response.json();
+          if (signal.aborted) return;
           setSearchResults(Array.isArray(data.videos) ? data.videos : []);
           setShowDropdown(true);
         }
       } catch (err) {
-        console.error("Search failed:", err);
+        if (!signal.aborted) console.error("Search failed:", err);
       } finally {
-        setIsSearching(false);
+        if (!signal.aborted) setIsSearching(false);
       }
     }, 600);
 
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [trimmedValue, isUrlInput]);
 
   const submitMedia = async (rawInput: string, seed?: MediaSeed) => {
@@ -123,15 +130,8 @@ export function MediaComposer({
     void submitMedia(value);
   };
 
-  const addSearchResult = (video: any) => {
-    void submitMedia(video.url, {
-      url: video.url,
-      provider: "youtube",
-      title: video.title,
-      duration: video.duration,
-      thumbnail: video.thumbnail,
-      author: video.author,
-    });
+  const addSearchResult = (video: SearchVideo) => {
+    void submitMedia(video.url, { ...video, provider: "youtube" });
   };
 
   return (

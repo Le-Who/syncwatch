@@ -9,8 +9,8 @@ import {
   useLayoutEffect,
 } from "react";
 import dynamic from "next/dynamic";
+import { queueAfterCurrent } from "@/lib/queue";
 import { useStore, useSettingsStore } from "@/lib/store";
-import { useShallow } from "zustand/react/shallow";
 
 function useEventCallback<Args extends unknown[], Return>(
   fn: (...args: Args) => Return,
@@ -73,21 +73,13 @@ export default function Player() {
   const connectionEpoch = useStore((s) => s.connectionEpoch);
   const connectionDeliveryFloor = useStore((s) => s.connectionDeliveryFloor);
   const canonicalDeliveryVersion = useStore((s) => s.canonicalDeliveryVersion);
-  const currentMediaId = useStore((s) => s.room?.currentMediaId);
   const occRollbackTick = useStore((s) => s.occRollbackTick);
-  const autoplayNext = useStore((s) => s.room?.settings.autoplayNext);
-
-  const currentMedia = useStore(
-    useShallow((s) =>
-      s.room?.playlist.find((item) => item.id === s.room?.currentMediaId),
-    ),
-  );
-
-  const playback = useStore(useShallow((s) => s.room?.playback));
-
-  const participantCount = useStore((s) =>
-    s.room ? Object.keys(s.room.participants).length : 0,
-  );
+  const currentMediaId = room?.currentMediaId;
+  const mediaIndex =
+    room?.playlist.findIndex((item) => item.id === currentMediaId) ?? -1;
+  const currentMedia = room?.playlist[mediaIndex];
+  const playback = room?.playback;
+  const autoplayNext = room?.settings.autoplayNext;
 
   const permissions =
     room && participantId
@@ -271,14 +263,17 @@ export default function Player() {
     }
   }, [providerName]);
 
-  const performProgrammaticSeek = (position: number, force = false) => {
-    if (!force && intentManager.isIgnoringNativeEvents()) return;
+  const seekProvider = (position: number) => {
+    const real = realPlayerRef.current;
+    if (seekPlayerTo(real, position, providerName)) return real;
+    const player = playerRef.current;
+    return seekPlayerTo(player, position, providerName) ? player : null;
+  };
 
+  const performProgrammaticSeek = (position: number) => {
     nativePauseResumeRef.current = null;
     intentManager.markProgrammaticSeek();
-    const provider = currentMedia?.provider?.toLowerCase();
-    if (seekPlayerTo(realPlayerRef.current, position, provider)) return;
-    seekPlayerTo(playerRef.current, position, provider);
+    seekProvider(position);
   };
 
   const [upNextDismissedForMedia, setUpNextDismissedForMedia] = useState<
@@ -556,42 +551,22 @@ export default function Player() {
     playerEvents.handleNativePause,
   ]);
 
-  const handleKeyboardSeek = useCallback(
-    (delta: number) => {
-      const currentPos = getAccurateTime();
-      const target = currentPos + delta;
-      const newPos = Math.max(
-        0,
-        duration > 0 ? Math.min(duration, target) : target,
-      );
-      intentManager.ignoreEventsFor(2000, true);
-      const provider = providerName;
-      let seekTarget = realPlayerRef.current;
-      if (!seekPlayerTo(seekTarget, newPos, provider)) {
-        seekTarget = playerRef.current;
-        if (!seekPlayerTo(seekTarget, newPos, provider)) seekTarget = null;
-      }
-      if (playing && provider === "twitch") {
-        seekTarget?.play?.();
-      }
-      if (canControl) {
-        if (playing) {
-          emitCommand("play", { position: newPos, forceSeek: true });
-        } else {
-          emitCommand("seek", { position: newPos });
-        }
-      }
-    },
-    [
-      getAccurateTime,
-      duration,
-      intentManager,
-      canControl,
-      playing,
-      emitCommand,
-      providerName,
-    ],
-  );
+  const submitSeek = (position: number) => {
+    if (!canControl) return;
+    intentManager.ignoreEventsFor(2000, true);
+    const target = seekProvider(position);
+    if (playing && providerName === "twitch") target?.play?.();
+    if (playing) {
+      emitCommand("play", { position, forceSeek: true });
+    } else {
+      emitCommand("seek", { position });
+    }
+  };
+
+  const handleKeyboardSeek = (delta: number) => {
+    const target = Math.max(0, getAccurateTime() + delta);
+    submitSeek(duration > 0 ? Math.min(duration, target) : target);
+  };
 
   const toggleFullscreen = useCallback(() => {
     if (fscreen.fullscreenEnabled && containerRef.current) {
@@ -629,41 +604,7 @@ export default function Player() {
       registerPossibleFlashback(getAccurateTime(), newPosition, currentMediaId);
     }
 
-    intentManager.ignoreEventsFor(2000, true);
-
-    const provider = providerName;
-    const didSeekRealPlayer = seekPlayerTo(
-      realPlayerRef.current,
-      newPosition,
-      provider,
-    );
-    if (didSeekRealPlayer) {
-      const realPlayer = realPlayerRef.current;
-      if (
-        playing &&
-        provider === "twitch" &&
-        typeof realPlayer?.play === "function"
-      ) {
-        realPlayer.play();
-      }
-    } else if (seekPlayerTo(playerRef.current, newPosition, provider)) {
-      const player = playerRef.current;
-      if (
-        playing &&
-        provider === "twitch" &&
-        typeof player?.play === "function"
-      ) {
-        player.play();
-      }
-    }
-
-    if (canControl) {
-      if (playing) {
-        emitCommand("play", { position: newPosition, forceSeek: true });
-      } else {
-        emitCommand("seek", { position: newPosition });
-      }
-    }
+    submitSeek(newPosition);
   };
 
   const handleNext = () => {
@@ -685,17 +626,6 @@ export default function Player() {
     currentMediaId && (permissions?.isLeader || permissions?.isOwnerOrMod),
   );
 
-
-  const nextItem = useStore(
-    useShallow((s) => {
-      if (!s.room || !currentMediaId) return null;
-      const idx = s.room.playlist.findIndex((i) => i.id === currentMediaId);
-      if (idx === -1) return null;
-      let n = s.room.playlist[idx + 1];
-      if (!n && s.room.settings.looping) n = s.room.playlist[0];
-      return n;
-    }),
-  );
 
   const [upNextState, setUpNextState] = useState({ show: false, remaining: 0 });
 
@@ -720,19 +650,21 @@ export default function Player() {
     return () => clearInterval(interval);
   }, [duration, getAccurateTime, autoplayNext, canControl, playing]);
 
-  if (!currentMedia) {
+  if (!room || !currentMedia) {
     return (
       <AwaitingSignal
         canAddPlaylist={canAddPlaylist}
-        participantCount={participantCount}
+        participantCount={room ? Object.keys(room.participants).length : 0}
         sendCommand={sendCommand}
       />
     );
   }
 
 
-  const timeRemaining = upNextState.remaining;
-  const showUpNext = upNextState.show && nextItem !== null;
+  const choices = autoplayNext && canControl && duration > 0 && upNextState.show
+    ? queueAfterCurrent(room, mediaIndex, true).choices
+    : [];
+  const nextItem = choices.length > 1 ? { title: "Shuffled video" } : choices[0];
 
   return (
     <div
@@ -812,9 +744,9 @@ export default function Player() {
           )}
         </div>
 
-        {showUpNext && upNextDismissedForMedia !== currentMediaId && (
+        {nextItem && upNextDismissedForMedia !== currentMediaId && (
           <UpNextOverlay
-            timeRemaining={timeRemaining}
+            timeRemaining={upNextState.remaining}
             nextItem={nextItem}
             onSkip={handleNext}
             onDismiss={() => setUpNextDismissedForMedia(currentMediaId ?? null)}

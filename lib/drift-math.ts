@@ -15,7 +15,7 @@ export function calculatePlaybackRate(
   isIframeProvider: boolean,
   providerName?: string,
   previouslyAdjusting: boolean = false,
-): { rate: number; isAdjusting: boolean } {
+): { rate: number; isAdjusting: boolean; saturated?: boolean } {
   const provider = providerName?.toLowerCase() || "";
   const isTwitch = provider === "twitch";
   const isYouTube = provider === "youtube";
@@ -47,8 +47,13 @@ export function calculatePlaybackRate(
 
     const rateAdjustment =
       currentPosition < expectedPosition ? 1 + adjustment : 1 - adjustment;
-    const finalRate = serverPlaybackRate * rateAdjustment;
-    return { rate: Math.max(0.5, Math.min(2.0, finalRate)), isAdjusting: true };
+    const rate = Math.max(
+      0.25,
+      Math.min(4, serverPlaybackRate * rateAdjustment),
+    );
+    if (rate === serverPlaybackRate)
+      return { rate, isAdjusting: false, saturated: true };
+    return { rate, isAdjusting: true };
   }
 
   return { rate: serverPlaybackRate, isAdjusting: false };

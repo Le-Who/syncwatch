@@ -6,7 +6,6 @@ import {
   joinRoom,
   participantCard,
 } from "./helpers/room";
-import { pulseOffline } from "./helpers/network";
 
 function pollingHandshake(page: Page) {
   return page.waitForResponse((response) => {
@@ -79,13 +78,34 @@ for (const upgradePolicy of ["reject", "hold"]) {
       await expectPeopleCount(page, 2);
       await expectPeopleCount(observer, 2);
 
-      const nextHandshake = pollingHandshake(page);
-      const nextUpgrade = watchBlockedUpgrade();
-      await pulseOffline(context, 1_500);
-      await nextHandshake;
-      await nextUpgrade;
+      const activePoll = ({ pathname, searchParams }: URL) =>
+        pathname === "/socket.io/" &&
+        searchParams.get("transport") === "polling" &&
+        searchParams.has("sid");
+      const interrupted = page.waitForEvent("requestfailed", (request) =>
+        activePoll(new URL(request.url())),
+      );
+      const reconnected = Promise.all([
+        interrupted,
+        pollingHandshake(page),
+        watchBlockedUpgrade(),
+      ]);
+      await page.route(
+        activePoll,
+        (route) => route.abort("internetdisconnected"),
+        {
+          times: 1,
+        },
+      );
+      const observerName = observer.getByRole("textbox", {
+        name: "Your nickname",
+      });
+      await observerName.fill("Observer Updated");
+      await observerName.press("Enter");
+      await reconnected;
       await expectPeopleCount(page, 2);
       await expectPeopleCount(observer, 2);
+      await expect(participantCard(page, "Observer Updated")).toBeVisible();
       const nickname = page.getByRole("textbox", { name: "Your nickname" });
       await nickname.fill("Polling Friend Reconnected");
       await nickname.press("Enter");

@@ -5,6 +5,7 @@ import { Scrubber } from "../../components/Scrubber";
 afterEach(() => {
   cleanup();
   fireEvent(document, new MouseEvent("pointerup", { bubbles: true }));
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -58,6 +59,22 @@ describe("Scrubber pointer seeking", () => {
     pointer(document, "pointermove", clientX);
     pointer(document, "pointerup", clientX);
     expect(events).toEqual(["start", expected]);
+  });
+
+  it("restores paused time on cancellation and refreshes the accessible duration", () => {
+    vi.useFakeTimers();
+    const { slider, props, rerender } = setup();
+    vi.advanceTimersByTime(32);
+    expect(screen.getByText("0:20")).toBeVisible();
+    pointer(slider, "pointerdown", 250);
+    vi.advanceTimersByTime(32);
+    expect(screen.getByText("1:15")).toBeVisible();
+    pointer(document, "pointercancel", 250);
+    vi.advanceTimersByTime(32);
+    expect(screen.getByText("0:20")).toBeVisible();
+    rerender(<Scrubber {...props} duration={200} />);
+    vi.advanceTimersByTime(32);
+    expect(slider).toHaveAttribute("aria-valuetext", "0:20 of 3:20");
   });
 
   it("starts a fresh drag after completing an earlier seek", () => {

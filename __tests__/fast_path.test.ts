@@ -97,8 +97,7 @@ describe("Fast-path OCC using the Redis test double", () => {
       "u1",
     );
 
-    expect(result.success).toBe(true);
-    expect(result.state).toBeDefined();
+    expect(result).toMatchObject({ success: true, state: expect.any(Object) });
 
     const latestState = await getRedisRoom(roomId);
     expect(latestState.playback.status).toBe("playing");
@@ -133,8 +132,7 @@ describe("Fast-path OCC using the Redis test double", () => {
       "unknown_user",
     );
 
-    expect(result.success).toBe(false);
-    expect(result.error).toBe("UNAUTHORIZED");
+    expect(result).toMatchObject({ success: false, error: "UNAUTHORIZED" });
   });
 
   it("TC-Fast-2b: Should allow viewer playback control when there is no leader", async () => {
@@ -219,8 +217,10 @@ describe("Fast-path OCC using the Redis test double", () => {
       "u4",
     );
 
-    expect(otherViewerResult.success).toBe(false);
-    expect(otherViewerResult.error).toBe("UNAUTHORIZED");
+    expect(otherViewerResult).toMatchObject({
+      success: false,
+      error: "UNAUTHORIZED",
+    });
 
     const leaderResult = await executeFastMutation(
       roomId,
@@ -411,8 +411,7 @@ describe("Fast-path OCC using the Redis test double", () => {
       "u1",
     );
 
-    expect(result.success).toBe(false);
-    expect(result.error).toBe("NO_CHANGE");
+    expect(result).toMatchObject({ success: false, error: "NO_CHANGE" });
   });
 
   it("deduplicates a playback nonce atomically and increments sequence once", async () => {

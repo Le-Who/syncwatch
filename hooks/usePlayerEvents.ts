@@ -7,7 +7,7 @@ import type { PlayerMethods } from "@/lib/types";
 import { getPlayerDuration } from "@/lib/player-adapters";
 import { PlaybackHealthController } from "@/lib/playback-health";
 
-export interface UsePlayerEventsOptions {
+interface UsePlayerEventsOptions {
   intentManager: PlaybackIntentManager;
   healthController: PlaybackHealthController;
   realPlayerRef: React.MutableRefObject<PlayerMethods | null>;

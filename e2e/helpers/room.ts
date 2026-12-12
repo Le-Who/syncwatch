@@ -19,13 +19,13 @@ const WAV_SAMPLE_RATE = 8_000;
 const RANGE_CHUNK_BYTES = 8_000;
 const WAV_BYTES = createSilentWav(MEDIA_DURATION_SECONDS, WAV_SAMPLE_RATE);
 
-export interface DeterministicMediaAdapter {
+interface DeterministicMediaAdapter {
   readonly requestCount: number;
   stall(): void;
   resume(): void;
 }
 
-export interface RoomClient {
+interface RoomClient {
   context: BrowserContext;
   page: Page;
   nickname: string;

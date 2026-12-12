@@ -44,14 +44,16 @@ class CompetingRepository extends InMemoryRoomRepository {
     if (!this.raced) {
       this.raced = true;
       const current = (await this.get(roomId))!;
+      const previousGeneration = current.generation;
       const winner = this.compete(current);
-      if (!winner) {
-        await this.expire(roomId, 0);
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      } else {
+      const replaced = winner?.generation !== previousGeneration;
+      if (!winner || replaced) await this.expire(roomId, 0);
+      if (winner) {
         winner.version = version + 1;
         winner.sequence += 1;
-        await super.compareAndSet(roomId, version, winner);
+        expect(
+          await super.compareAndSet(roomId, replaced ? 0 : version, winner),
+        ).toBe(true);
       }
       this.winner = await this.get(roomId);
       return false;
@@ -65,7 +67,7 @@ function harness(
   repository: InMemoryRoomRepository = new InMemoryRoomRepository([room]),
 ) {
   const events: RoomEvent[] = [];
-  const persisted: RoomState[] = [];
+  const persisted: Pick<RoomState, "id" | "sequence" | "lastActivity">[] = [];
   const service = new RoomCommandService({
     repository,
     eventBus: new RoomEventBus((_roomId, event) => events.push(event)),
@@ -283,6 +285,10 @@ describe("slow commands revalidate the authoritative snapshot after a CAS confli
 describe("bulk playlist commands are atomic", () => {
   it.each([
     {
+      label: "a blank URL",
+      urls: ["https://example.com/new.mp4", "   "],
+    },
+    {
       label: "an existing URL",
       urls: [`https://example.com/${a}.mp4`, "https://example.com/new.mp4"],
     },
@@ -363,6 +369,42 @@ describe("bulk playlist commands are atomic", () => {
       room: { playlist: stored.playlist },
     });
   });
+});
+
+it("keeps a queued chat bound to its sender when the socket changes identity", async () => {
+  const room = fixture();
+  const repository = new InMemoryRoomRepository([room]);
+  const service = new RoomCommandService({
+    repository,
+    eventBus: new RoomEventBus(() => {}),
+  });
+  const context = { currentRoomId: room.id, currentParticipantId: "p2" };
+  const pending = service.execute(context, {
+    roomId: room.id,
+    nonce: randomUUID(),
+    clientSequence: 1,
+    command: { type: "send_chat", payload: { message: "hello" } },
+  });
+  context.currentParticipantId = "p0";
+  expect(await pending).toMatchObject({ status: "applied" });
+  expect((await repository.get(room.id))?.chat).toMatchObject([
+    { participantId: "p2", nickname: "p2" },
+  ]);
+});
+
+it("only transfers ownership to a participant in the room", async () => {
+  const { send, repository, events } = harness();
+  const ack = await send(
+    "transfer_owner",
+    { targetParticipantId: "toString" },
+    randomUUID(),
+    "p0",
+  );
+  expect(ack).toMatchObject({ status: "rejected", code: "INVALID_COMMAND" });
+  expect((await repository.get("room-test"))?.participants.p0.role).toBe(
+    "owner",
+  );
+  expect(events).toEqual([]);
 });
 
 describe("playlist resume positions", () => {

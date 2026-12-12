@@ -2,6 +2,29 @@ import { describe, expect, it, vi } from "vitest";
 import { buildMediaAddCommand, MediaComposeError } from "@/lib/media-compose";
 
 describe("buildMediaAddCommand", () => {
+  it("checks the entire batch before starting provider requests", async () => {
+    const fetcher = vi.fn();
+    await expect(
+      buildMediaAddCommand("https://example.com/episode-${1-99}.mp4, bad", {
+        fetcher,
+        canPlay: () => true,
+      }),
+    ).rejects.toThrow(MediaComposeError);
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("passes a playlist identifier as a single query value", async () => {
+    const fetcher = vi.fn().mockResolvedValue({ ok: false });
+    await expect(
+      buildMediaAddCommand("https://youtu.be/v?list=PL1%26extra%3D2", {
+        fetcher,
+      }),
+    ).rejects.toThrow(MediaComposeError);
+    expect(fetcher).toHaveBeenCalledWith(
+      "/api/youtube/playlist?listId=PL1%26extra%3D2",
+    );
+  });
+
   it("builds a single add_item command with metadata, start time, and insert mode", async () => {
     const fetcher = vi.fn(async () => ({
       ok: true,

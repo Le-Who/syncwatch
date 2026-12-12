@@ -1,9 +1,9 @@
 export type CanonicalPlaybackStatus = "playing" | "paused" | "ended";
 /** @deprecated Use CanonicalPlaybackStatus for in-memory room state. */
-export type LegacyPlaybackStatus = CanonicalPlaybackStatus | "buffering";
+type LegacyPlaybackStatus = CanonicalPlaybackStatus | "buffering";
 export type PlaybackStatus = CanonicalPlaybackStatus;
 
-const MAX_CONNECTION_IDS = 32;
+export const MAX_CONNECTION_IDS = 32;
 const MAX_CONNECTION_ID_LENGTH = 128;
 const MAX_PROCESSED_COMMAND_NONCES = 256;
 const MAX_COMMAND_NONCE_LENGTH = 128;
@@ -92,7 +92,7 @@ export interface RoomState {
   processedCommandNonces?: string[];
 }
 
-export type LegacyRoomStateInput = Omit<
+type LegacyRoomStateInput = Omit<
   Partial<RoomState>,
   "playback" | "participants" | "settings"
 > & {
@@ -203,6 +203,12 @@ export function normalizeRoomState(input: LegacyRoomStateInput): RoomState {
   const now = Date.now();
   const playback = input.playback ?? {};
   const playlist = Array.isArray(input.playlist) ? input.playlist : [];
+  const played = Array.isArray(input.shufflePlayedIds)
+    ? input.shufflePlayedIds
+    : [];
+  const playlistIds = played.length
+    ? new Set(playlist.map((item) => item.id))
+    : null;
   const participants = Object.fromEntries(
     Object.entries(input.participants ?? {}).map(([id, participant]) => [
       id,
@@ -245,13 +251,12 @@ export function normalizeRoomState(input: LegacyRoomStateInput): RoomState {
     nextMediaId: playlist.some((item) => item.id === input.nextMediaId)
       ? input.nextMediaId
       : null,
-    shufflePlayedIds: Array.isArray(input.shufflePlayedIds)
-      ? input.shufflePlayedIds.filter((id) =>
-          playlist.some((item) => item.id === id),
-        )
+    shufflePlayedIds: playlistIds
+      ? played.filter((id) => playlistIds.has(id))
       : [],
     leaderId:
-      typeof input.leaderId === "string" && participants[input.leaderId]
+      typeof input.leaderId === "string" &&
+      Object.hasOwn(participants, input.leaderId)
         ? input.leaderId
         : null,
     playback: {
@@ -288,6 +293,31 @@ export function normalizeRoomState(input: LegacyRoomStateInput): RoomState {
       MAX_COMMAND_NONCE_LENGTH,
     ),
   };
+}
+
+export function sanitizeRoom(room: RoomState): RoomState {
+  const snapshot = normalizeRoomState(room);
+  delete snapshot.processedCommandNonces;
+  for (const participant of Object.values(snapshot.participants)) {
+    delete participant.sessionToken;
+    delete participant.connectionIds;
+  }
+  return snapshot;
+}
+
+export function recordRoomCommand(
+  room: RoomState,
+  nonce: string | undefined,
+  now: number,
+) {
+  room.version++;
+  room.sequence++;
+  room.lastActivity = now;
+  if (!nonce) return;
+  const history = (room.processedCommandNonces ??= []);
+  history.push(nonce);
+  if (history.length > MAX_PROCESSED_COMMAND_NONCES)
+    room.processedCommandNonces = history.slice(-MAX_PROCESSED_COMMAND_NONCES);
 }
 
 export interface PlayerMethods {

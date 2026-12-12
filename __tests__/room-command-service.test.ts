@@ -585,6 +585,22 @@ describe("RoomCommandService", () => {
     expect(new Set(stored?.playlist.map((item) => item.url)).size).toBe(25);
   });
 
+  it("checks the leader before reporting a stale playback run", async () => {
+    const room = makeRoom();
+    room.leaderId = "p0";
+    room.mediaRun = 2;
+    const { service, events } = harness(room);
+    const ack = await service.execute(
+      contextFor(room.id, "p1"),
+      envelope(room.id, {
+        type: "play",
+        payload: { position: 1, roomGeneration: "legacy", mediaRun: 1 },
+      }),
+    );
+    expect(ack).toMatchObject({ status: "rejected", code: "NOT_PERMITTED" });
+    expect(events).toEqual([]);
+  });
+
   it("rechecks in-memory playback permission after a CAS conflict", async () => {
     class PermissionChangingRepository extends InMemoryRoomRepository {
       private shouldConflict = true;

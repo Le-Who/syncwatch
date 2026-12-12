@@ -58,6 +58,26 @@ function fixture(
   return { read, send };
 }
 describe("authoritative queue advancement", () => {
+  it("stops playback when the last playing item is removed", async () => {
+    const { send, read } = fixture({ single: true });
+    await send("remove_item", { itemId: ids[0] });
+    expect(await read()).toMatchObject({
+      currentMediaId: null,
+      playback: { status: "paused", basePosition: 0 },
+    });
+  });
+
+  it.each(["remove_item", "next", "video_ended"])(
+    "%s forgets the flashback when discarding temporary media",
+    async (type) => {
+      const { send, read } = fixture({ temporary: 0 });
+      await send("rewind", { seconds: 5 });
+      expect((await read()).flashbacks[ids[0]]).toBeDefined();
+      await send(type, type === "remove_item" ? { itemId: ids[0] } : undefined);
+      expect((await read()).flashbacks).toEqual({});
+    },
+  );
+
   for (const type of ["next", "video_ended"])
     for (const shuffle of [false, true])
       it(`${type} does not restart a removal-selected Set as next item (shuffle ${shuffle})`, async () => {

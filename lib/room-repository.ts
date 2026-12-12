@@ -1,31 +1,18 @@
 import type { Participant, RoomState } from "./types";
-import type {
-  CommandRejectionCode,
-  RoomCommand,
-} from "./room-command-contract";
-import type { CanonicalPlayback } from "./room-events";
-import { applyFastCommand } from "./room-logic";
-import { expireRedisRoom, getRedisRoom, setRedisRoomCAS } from "./redis-actor";
+import {
+  applyPlayback,
+  playbackReceipt,
+  type PlaybackCommand,
+  type PlaybackMutationResult,
+} from "./room-playback";
+import {
+  expireRedisRoom,
+  getRedisRoom,
+  mutateLocalPlayback,
+  setRedisRoomCAS,
+} from "./redis-actor";
 import { executeFastMutation } from "./redis-lua";
 import { getRedisClient } from "./redis-rate-limit";
-
-export type PlaybackCommand = Extract<
-  RoomCommand,
-  {
-    type:
-      | "play"
-      | "pause"
-      | "seek"
-      | "buffering"
-      | "update_rate"
-      | "sync_correction";
-  }
->;
-
-export type PlaybackMutationResult =
-  | { status: "applied"; room: RoomState; playback: CanonicalPlayback }
-  | { status: "ignored"; code: "DUPLICATE" | "NO_CHANGE" }
-  | { status: "rejected"; code: CommandRejectionCode };
 
 export type RoomMutationDecision<T> =
   | { status: "commit"; next: RoomState; value: T }
@@ -52,52 +39,18 @@ export interface RoomRepository {
   mutatePlayback(
     roomId: string,
     command: PlaybackCommand,
-    actor: Participant,
+    actor: Pick<Participant, "id">,
   ): Promise<PlaybackMutationResult>;
   expire(roomId: string, ttlSeconds: number): Promise<void>;
 }
 
 type Clock = () => number;
 
-const MAX_PROCESSED_NONCES = 256;
 const MAX_CAS_ATTEMPTS = 64;
 
 function waitForRetry(attempt: number) {
   const delayMs = Math.min(1 + Math.floor(attempt / 4), 20);
   return new Promise((resolve) => setTimeout(resolve, delayMs));
-}
-
-function cloneRoom(room: RoomState): RoomState {
-  return structuredClone(room);
-}
-
-function canonicalPlayback(room: RoomState): CanonicalPlayback {
-  return {
-    mediaItemId: room.currentMediaId,
-    mediaRun: room.mediaRun ?? 0,
-    generation: room.generation ?? "legacy",
-    status: room.playback.status,
-    basePosition: room.playback.basePosition,
-    baseTimestamp: room.playback.baseTimestamp,
-    rate: room.playback.rate,
-    sequence: room.sequence,
-    updatedBy: room.playback.updatedBy,
-    ...(room.playback.lastActionNonce
-      ? { lastActionNonce: room.playback.lastActionNonce }
-      : {}),
-  };
-}
-
-function hasProcessedNonce(room: RoomState, nonce: string | undefined) {
-  return Boolean(nonce && room.processedCommandNonces?.includes(nonce));
-}
-
-function rememberNonce(room: RoomState, nonce: string | undefined) {
-  if (!nonce) return;
-  room.processedCommandNonces = [
-    ...(room.processedCommandNonces ?? []).filter((value) => value !== nonce),
-    nonce,
-  ].slice(-MAX_PROCESSED_NONCES);
 }
 
 abstract class SerializedRoomRepository implements RoomRepository {
@@ -136,11 +89,11 @@ abstract class SerializedRoomRepository implements RoomRepository {
     return this.serialize(roomId, async () => {
       for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
         const room = await this.get(roomId);
+        const expectedVersion = room?.version ?? 0;
         const decision = await operation(room);
         if (decision.status === "return") {
           return { status: "returned", value: decision.value };
         }
-        const expectedVersion = room?.version ?? 0;
         if (await this.compareAndSet(roomId, expectedVersion, decision.next)) {
           return {
             status: "committed",
@@ -157,65 +110,20 @@ abstract class SerializedRoomRepository implements RoomRepository {
   async mutatePlayback(
     roomId: string,
     command: PlaybackCommand,
-    actor: Participant,
+    actor: Pick<Participant, "id">,
   ): Promise<PlaybackMutationResult> {
-    return this.serialize(roomId, async () => {
-      for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
-        const room = await this.get(roomId);
-        if (!room) return { status: "rejected", code: "NOT_JOINED" };
-        const authoritativeActor = room.participants[actor.id];
-        if (!authoritativeActor) {
-          return { status: "rejected", code: "NOT_PARTICIPANT" };
-        }
-
-        const nonce = command.payload?.nonce;
-        if (hasProcessedNonce(room, nonce)) {
-          return { status: "ignored", code: "DUPLICATE" };
-        }
-        if (
-          command.type !== "buffering" &&
-          (command.payload.mediaRun !== (room.mediaRun ?? 0) ||
-            command.payload.roomGeneration !== (room.generation ?? "legacy"))
-        ) {
-          return { status: "rejected", code: "STALE_MEDIA" };
-        }
-
-        const baseVersion = room.version;
-        const serverTime = this.now();
-        const result = applyFastCommand(
-          room,
-          command.type,
-          command.payload,
-          authoritativeActor.id,
-          authoritativeActor.id,
-          serverTime,
-        );
-        if (result === "unauthorized") {
-          return { status: "rejected", code: "NOT_PERMITTED" };
-        }
-        if (result === "unchanged") {
-          return { status: "ignored", code: "NO_CHANGE" };
-        }
-        if (result === "invalid") {
-          return { status: "rejected", code: "INVALID_COMMAND" };
-        }
-
-        room.version = baseVersion + 1;
-        room.sequence += 1;
-        room.lastActivity = serverTime;
-        rememberNonce(room, nonce);
-        if (!(await this.compareAndSet(roomId, baseVersion, room))) {
-          await waitForRetry(attempt);
-          continue;
-        }
-        return {
-          status: "applied",
-          room,
-          playback: canonicalPlayback(room),
-        };
-      }
-      return { status: "rejected", code: "CONTENTION" };
-    });
+    const result = await this.mutateRoom<PlaybackMutationResult>(
+      roomId,
+      (room) => {
+        const value = applyPlayback(room, command, actor.id, this.now());
+        return room && value.status === "applied"
+          ? { status: "commit", next: room, value }
+          : { status: "return", value };
+      },
+    );
+    return result.status === "contended"
+      ? { status: "rejected", code: "CONTENTION" }
+      : result.value;
   }
 }
 
@@ -228,12 +136,13 @@ export class InMemoryRoomRepository extends SerializedRoomRepository {
 
   constructor(initialRooms: RoomState[] = [], now: Clock = Date.now) {
     super(now);
-    for (const room of initialRooms) this.rooms.set(room.id, cloneRoom(room));
+    for (const room of initialRooms)
+      this.rooms.set(room.id, structuredClone(room));
   }
 
   async get(roomId: string) {
     const room = this.rooms.get(roomId);
-    return room ? cloneRoom(room) : null;
+    return room ? structuredClone(room) : null;
   }
 
   async compareAndSet(
@@ -242,19 +151,29 @@ export class InMemoryRoomRepository extends SerializedRoomRepository {
     next: RoomState,
   ) {
     const existing = this.rooms.get(roomId);
-    if (existing && existing.version !== expectedVersion) return false;
+    if (
+      existing &&
+      (existing.version !== expectedVersion ||
+        (existing.generation || "legacy") !== (next.generation || "legacy"))
+    )
+      return false;
     if (!existing && expectedVersion !== 0) return false;
-    this.rooms.set(roomId, cloneRoom(next));
+    this.rooms.set(roomId, structuredClone(next));
+    clearTimeout(this.expiryTimers.get(roomId));
+    this.expiryTimers.delete(roomId);
     return true;
   }
 
   async expire(roomId: string, ttlSeconds: number) {
+    if (!this.rooms.has(roomId)) return;
     const existingTimer = this.expiryTimers.get(roomId);
     if (existingTimer) clearTimeout(existingTimer);
-    const timer = setTimeout(() => {
+    const remove = () => {
       this.rooms.delete(roomId);
       this.expiryTimers.delete(roomId);
-    }, ttlSeconds * 1_000);
+    };
+    if (ttlSeconds <= 0) return remove();
+    const timer = setTimeout(remove, ttlSeconds * 1_000);
     timer.unref?.();
     this.expiryTimers.set(roomId, timer);
   }
@@ -276,10 +195,12 @@ export class RedisRoomRepository extends SerializedRoomRepository {
   async mutatePlayback(
     roomId: string,
     command: PlaybackCommand,
-    actor: Participant,
+    actor: Pick<Participant, "id">,
   ): Promise<PlaybackMutationResult> {
     if (!getRedisClient()) {
-      return super.mutatePlayback(roomId, command, actor);
+      return this.serialize(roomId, async () =>
+        mutateLocalPlayback(roomId, command, actor.id, this.now()),
+      );
     }
 
     const result = await executeFastMutation(
@@ -287,31 +208,28 @@ export class RedisRoomRepository extends SerializedRoomRepository {
       command.type,
       command.payload,
       actor.id,
+      "compact",
     );
     if (!result.success) {
-      if (result.error === "STALE_MEDIA") {
-        return { status: "rejected", code: "STALE_MEDIA" };
+      if (result.missingParticipant)
+        return { status: "rejected", code: "NOT_PARTICIPANT" };
+      const code = result.error;
+      if (code === "DUPLICATE" || code === "NO_CHANGE")
+        return { status: "ignored", code };
+      switch (code) {
+        case "ROOM_NOT_FOUND":
+          return { status: "rejected", code: "NOT_JOINED" };
+        case "STALE_MEDIA":
+          return { status: "rejected", code };
+        case "UNAUTHORIZED":
+          return { status: "rejected", code: "NOT_PERMITTED" };
+        case "VERSION_CONFLICT":
+          return { status: "rejected", code: "CONTENTION" };
+        default:
+          return { status: "rejected", code: "INVALID_COMMAND" };
       }
-      if (result.error === "DUPLICATE") {
-        return { status: "ignored", code: "DUPLICATE" };
-      }
-      if (result.error === "NO_CHANGE") {
-        return { status: "ignored", code: "NO_CHANGE" };
-      }
-      if (result.error === "UNAUTHORIZED") {
-        return { status: "rejected", code: "NOT_PERMITTED" };
-      }
-      if (result.error === "VERSION_CONFLICT") {
-        return { status: "rejected", code: "CONTENTION" };
-      }
-      return { status: "rejected", code: "INVALID_COMMAND" };
     }
-    const room = result.state as RoomState;
-    return {
-      status: "applied",
-      room,
-      playback: canonicalPlayback(room),
-    };
+    return playbackReceipt(result.state);
   }
 
   async expire(roomId: string, ttlSeconds: number) {

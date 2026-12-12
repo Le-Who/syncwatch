@@ -1,115 +1,42 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { checkRedisRateLimit } from "@/lib/redis-rate-limit";
-import { Worker } from "worker_threads";
+import { runYoutubeWorker } from "@/lib/youtube-worker";
 import { LRUCache } from "@/lib/lru-cache";
 import { getAppRouteClientIp } from "@/lib/rate-limit";
 
-const ytSearchQuerySchema = z.string().min(1);
-
-const ytSearchVideoSchema = z.object({
-  title: z.string(),
-  url: z.string(),
-  seconds: z.number().int().nonnegative().catch(0),
-  thumbnail: z.string().url().catch(""),
-  author: z.object({ name: z.string() }).catch({ name: "Unknown" }),
-});
+const ytSearchVideoSchema = z
+  .object({
+    title: z.string(),
+    url: z.string().url(),
+    seconds: z.number().int().nonnegative().catch(0),
+    thumbnail: z.string().url().catch(""),
+    author: z.object({ name: z.string() }).catch({ name: "Unknown" }),
+  })
+  .transform(({ title, url, seconds, thumbnail, author }) => ({
+    title,
+    url,
+    duration: seconds,
+    thumbnail,
+    author: author.name,
+  }));
 
 const ytSearchResponseSchema = z.object({
-  videos: z.array(ytSearchVideoSchema).catch([]),
+  videos: z.array(ytSearchVideoSchema.optional().catch(undefined)),
 });
 
-const searchCache = new LRUCache<string, any>(200, 1000 * 60 * 60);
+const searchCache = new LRUCache<string, z.infer<typeof ytSearchVideoSchema>[]>(
+  200,
+  3_600_000,
+);
+let googleFailures = 0;
+let lastGoogleFailure = 0;
 
-class CircuitBreaker {
-  private failures = 0;
-  private lastFailureTime = 0;
-  constructor(
-    private threshold: number,
-    private resetTimeoutMs: number,
-  ) {}
-
-  isOpen(): boolean {
-    if (this.failures >= this.threshold) {
-      if (Date.now() - this.lastFailureTime > this.resetTimeoutMs) {
-        this.failures = 0;
-        return false;
-      }
-      return true;
-    }
-    return false;
-  }
-
-  recordFailure() {
-    this.failures++;
-    this.lastFailureTime = Date.now();
-  }
-
-  recordSuccess() {
-    this.failures = 0;
-  }
-}
-
-const ytSearchBreaker = new CircuitBreaker(5, 60000);
-
-const workerCode = `
-  import { parentPort, workerData } from 'node:worker_threads';
-  import { createRequire } from 'node:module';
-  import { join } from 'node:path';
-  import { pathToFileURL } from 'node:url';
-  const require = createRequire(pathToFileURL(join(workerData.moduleRoot, 'package.json')));
-  const yts = require('yt-search');
-
-  if (workerData.probe === true) {
-    parentPort.postMessage({ ready: true });
-  } else {
-    yts(workerData.query).then((res) => {
-      parentPort.postMessage({ success: true, data: res });
-    }).catch((err) => {
-      parentPort.postMessage({ success: false, error: err.message });
-    });
-  }
-`;
-
-export function createYoutubeSearchWorkerModuleUrl(): URL {
-  return new URL(
-    `data:text/javascript;base64,${Buffer.from(workerCode).toString("base64")}`,
-  );
-}
-
-function searchYoutubeWithWorker(
-  query: string,
-  timeoutMs: number,
-): Promise<any> {
-  return new Promise((resolve, reject) => {
-    const worker = new Worker(createYoutubeSearchWorkerModuleUrl(), {
-      workerData: { query, moduleRoot: process.cwd() },
-    });
-
-    const timeout = setTimeout(() => {
-      worker.terminate();
-      reject(new Error("Timeout"));
-    }, timeoutMs);
-
-    worker.on("message", (msg) => {
-      clearTimeout(timeout);
-      worker.terminate();
-      if (msg.success) resolve(msg.data);
-      else reject(new Error(msg.error));
-    });
-
-    worker.on("error", (err) => {
-      clearTimeout(timeout);
-      worker.terminate();
-      reject(err);
-    });
-
-    worker.on("exit", (code) => {
-      clearTimeout(timeout);
-      if (code !== 0)
-        reject(new Error("Worker stopped with exit code " + code));
-    });
-  });
+function canTryGoogle() {
+  if (googleFailures < 5) return true;
+  if (Date.now() - lastGoogleFailure <= 60_000) return false;
+  googleFailures = 0;
+  return true;
 }
 
 async function searchWithGoogleApi(query: string, apiKey: string) {
@@ -128,13 +55,20 @@ async function searchWithGoogleApi(query: string, apiKey: string) {
 
   if (!data.items) return { videos: [] };
 
-  const videos = data.items.map((item: any) => ({
-    title: item.snippet.title,
-    url: `https://youtube.com/watch?v=${item.id.videoId}`,
-    seconds: 0,
-    thumbnail: item.snippet.thumbnails?.default?.url || "",
-    author: { name: item.snippet.channelTitle || "Unknown" },
-  }));
+  const videos = data.items
+    .filter(
+      (item: any) =>
+        typeof item?.id?.videoId === "string" &&
+        item.id.videoId &&
+        item.snippet,
+    )
+    .map((item: any) => ({
+      title: item.snippet.title,
+      url: `https://youtube.com/watch?v=${item.id.videoId}`,
+      seconds: 0,
+      thumbnail: item.snippet.thumbnails?.default?.url || "",
+      author: { name: item.snippet.channelTitle || "Unknown" },
+    }));
   return { videos };
 }
 
@@ -149,18 +83,13 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: "Too many requests" }, { status: 429 });
   }
 
-  const { searchParams } = new URL(request.url);
-  const rawQ = searchParams.get("q");
-
-  const qResult = ytSearchQuerySchema.safeParse(rawQ);
-  if (!qResult.success) {
+  const q = new URL(request.url).searchParams.get("q");
+  if (!q) {
     return NextResponse.json(
       { error: "Query missing or invalid" },
       { status: 400 },
     );
   }
-
-  const q = qResult.data;
 
   const cached = searchCache.get(q);
   if (cached) {
@@ -171,18 +100,19 @@ export async function GET(request: Request) {
     let rawResult;
     const googleApiKey = process.env.YOUTUBE_API_KEY;
 
-    if (googleApiKey && !ytSearchBreaker.isOpen()) {
+    if (googleApiKey && canTryGoogle()) {
       try {
         rawResult = await searchWithGoogleApi(q, googleApiKey);
-        ytSearchBreaker.recordSuccess();
+        googleFailures = 0;
       } catch (e) {
         console.error("Google API failed, falling back to scraped worker:", e);
-        ytSearchBreaker.recordFailure();
-        rawResult = await searchYoutubeWithWorker(q, 5000);
+        googleFailures++;
+        lastGoogleFailure = Date.now();
       }
-    } else {
+    }
+    if (!rawResult) {
       try {
-        rawResult = await searchYoutubeWithWorker(q, 5000);
+        rawResult = await runYoutubeWorker(q);
       } catch (e) {
         console.error("Scraped worker failed:", e);
         return NextResponse.json(
@@ -194,13 +124,7 @@ export async function GET(request: Request) {
 
     const parsedData = ytSearchResponseSchema.parse(rawResult);
 
-    const videos = parsedData.videos.slice(0, 5).map((v) => ({
-      title: v.title,
-      url: v.url,
-      duration: v.seconds ?? 0,
-      thumbnail: v.thumbnail ?? "",
-      author: v.author?.name ?? "Unknown",
-    }));
+    const videos = parsedData.videos.filter((v) => v !== undefined).slice(0, 5);
 
     searchCache.set(q, videos);
 

@@ -33,6 +33,12 @@ The deterministic suite checks:
   200/1200 ms HTTP jitter plus a real offline Socket.IO pulse; and
 - observable healthy media advancement followed by all-client convergence.
 
+In the upgrade tests a nickname change drives traffic and Playwright aborts
+one polling request that already has a session ID. The test requires an
+observed failure, a fresh handshake and the updated participant list. A brief
+offline interval on localhost can end without any polling request failing.
+The degraded-network test still uses a browser-wide offline interval.
+
 `setLatency()` uses Chromium CDP HTTP emulation with 1,500,000-byte/s download,
 750,000-byte/s upload, and the requested latency. HTTP latency alone does not
 delay an established WebSocket, so the suite never treats it as transport

@@ -1,161 +1,76 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { randomUUID } from "node:crypto";
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
 import { executeFastMutation } from "../lib/redis-lua";
 import { applyAddItem } from "../lib/room-logic";
 import { getRedisClient } from "../lib/redis-rate-limit";
-import {
-  setRedisRoom,
-  getRedisRoom,
-  setRedisRoomCAS,
-} from "../lib/redis-actor";
+import { setRedisRoom } from "../lib/redis-actor";
 import { RedisRoomRepository } from "../lib/room-repository";
-import { RoomState } from "../lib/types";
 import { installRedisMock, uninstallRedisMock } from "./helpers/redis-mock";
+import { roomWithParticipants } from "./helpers/room-fixtures";
 
-describe("OCC Thrashing Simulation (Phase 1)", () => {
-  const roomId = "test-occ-room";
-  let redis: NonNullable<ReturnType<typeof getRedisClient>>;
-  let usingMock = false;
+describe("optimistic concurrency", () => {
+  const roomId = `test-occ-${randomUUID()}`;
+  const repository = new RedisRoomRepository();
+  const redis = getRedisClient();
 
-  beforeAll(async () => {
-    const configuredRedis = getRedisClient();
-    if (!configuredRedis) {
-      installRedisMock();
-      redis = getRedisClient()!;
-      usingMock = true;
-    } else {
-      redis = configuredRedis;
-    }
-    await redis.flushall();
-    await setRedisRoom(roomId, {
-      id: roomId,
-      version: 1,
-      sequence: 1,
-      participants: {
-        u1: {
-          id: "u1",
-          role: "owner",
-          nickname: "u1",
-          joinedAt: 1,
-          lastSeen: Date.now(),
-          connection: "connected",
-          playbackHealth: "idle",
-          readyMediaId: null,
-        },
-        u2: {
-          id: "u2",
-          role: "viewer",
-          nickname: "u2",
-          joinedAt: 2,
-          lastSeen: Date.now(),
-          connection: "connected",
-          playbackHealth: "idle",
-          readyMediaId: null,
-        },
-      },
-      settings: { controlMode: "open", autoplayNext: true, looping: false },
-      playlist: [],
-      chat: [],
-      currentMediaId: null,
-      leaderId: null,
-      playback: {
-        status: "paused",
-        basePosition: 0,
-        baseTimestamp: Date.now(),
-        rate: 1,
-        updatedBy: "u1",
-      },
-      name: "OCC Test Room",
-      flashbacks: {},
-      lastActivity: Date.now(),
-    } as RoomState);
+  beforeAll(() => {
+    if (!redis) installRedisMock();
+  });
+
+  beforeEach(async () => {
+    await setRedisRoom(roomId, { ...roomWithParticipants(2), id: roomId });
   });
 
   afterAll(async () => {
-    if (usingMock) uninstallRedisMock();
-    else if (redis) await redis.flushall();
+    if (!redis) return uninstallRedisMock();
+    await redis.del(`room_state:${roomId}`);
+    await redis.quit();
   });
 
-  it("should handle 100 concurrent fast-path mutations via Lua without deadlocking", async () => {
-    const intents: Promise<any>[] = [];
-    for (let i = 0; i < 100; i++) {
-      intents.push(
+  it("commits every one of 100 concurrent playback updates once", async () => {
+    const results = await Promise.all(
+      Array.from({ length: 100 }, (_, position) =>
         executeFastMutation(
           roomId,
           "seek",
-          { position: i, mediaRun: 0, roomGeneration: "legacy" },
-          "u1",
+          {
+            position,
+            mediaRun: 0,
+            roomGeneration: "legacy",
+            nonce: randomUUID(),
+          },
+          "p0",
         ),
-      );
-    }
-    const results = await Promise.all(intents);
-
-    const successes = results.filter((r) => r.success);
-    expect(successes.length).toBe(100);
+      ),
+    );
+    expect(results.every((result) => result.success)).toBe(true);
+    const room = await repository.get(roomId);
+    expect(room?.sequence).toBe(101);
+    expect(new Set(room?.processedCommandNonces).size).toBe(100);
   });
 
-  it("should apply 10 playlist additions via CAS without read-modify-write collisions", async () => {
-    for (let i = 0; i < 10; i++) {
-      let retries = 10;
-      while (retries > 0) {
-        const room = (await getRedisRoom(roomId)) as RoomState;
-        const baseVersion = room.version;
-        const changed = applyAddItem(room, { url: `vid_${i}` }, "u1", "u1");
-        if (changed) {
+  it("preserves 10 competing playlist additions across independent writers", async () => {
+    const urls = Array.from({ length: 10 }, (_, index) => `vid_${index}`);
+    const results = await Promise.all(
+      urls.map((url) =>
+        new RedisRoomRepository().mutateRoom(roomId, (room) => {
+          if (!room || !applyAddItem(room, { url }, "p0", "p0"))
+            throw new Error("Unexpected rejection");
           room.version++;
-          room.lastActivity = Date.now();
-          const success = await setRedisRoomCAS(roomId, room, baseVersion);
-          if (success) break;
-        }
-        retries--;
-      }
-    }
-
-    const roomStr = await redis.get(`room_state:${roomId}`);
-    const room = JSON.parse(roomStr!);
-    expect(room.playlist.length).toBe(10);
+          return { status: "commit", next: room, value: url };
+        }),
+      ),
+    );
+    expect(results.every((result) => result.status === "committed")).toBe(true);
+    const room = await repository.get(roomId);
+    expect(room?.playlist.map((item) => item.url).sort()).toEqual(urls);
+    expect(room?.version).toBe(11);
   });
 
   it("rejects a stale slow-state compare-and-set version", async () => {
-    await setRedisRoom(roomId, {
-      id: roomId,
-      version: 5,
-      sequence: 5,
-      participants: {
-        u1: {
-          id: "u1",
-          role: "owner",
-          nickname: "u1",
-          joinedAt: 1,
-          lastSeen: Date.now(),
-          connection: "connected",
-          playbackHealth: "idle",
-          readyMediaId: null,
-        },
-      },
-      settings: { controlMode: "open", autoplayNext: true, looping: false },
-      playlist: [],
-      chat: [],
-      currentMediaId: null,
-      leaderId: null,
-      playback: {
-        status: "paused",
-        basePosition: 0,
-        baseTimestamp: Date.now(),
-        rate: 1,
-        updatedBy: "u1",
-      },
-      name: "OCC Test",
-      flashbacks: {},
-      lastActivity: Date.now(),
-    } as RoomState);
-
-    const repository = new RedisRoomRepository();
-    const fresh = (await repository.get(roomId))!;
-    const stale = structuredClone(fresh);
-    fresh.version = 6;
-    stale.version = 6;
-
-    expect(await repository.compareAndSet(roomId, 5, fresh)).toBe(true);
-    expect(await repository.compareAndSet(roomId, 5, stale)).toBe(false);
+    const snapshot = (await repository.get(roomId))!;
+    const next = { ...snapshot, version: 2 };
+    expect(await repository.compareAndSet(roomId, 1, next)).toBe(true);
+    expect(await repository.compareAndSet(roomId, 1, next)).toBe(false);
   });
 });

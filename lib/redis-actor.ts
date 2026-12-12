@@ -1,5 +1,7 @@
 import { getRedisClient } from "./redis-rate-limit";
-import { normalizeRoomState } from "./types";
+import { applyPlayback, type PlaybackCommand } from "./room-playback";
+import { normalizeRoomState, type RoomState } from "./types";
+import { LRUCache } from "./lru-cache";
 import type { Redis } from "ioredis";
 
 export const pubClient = getRedisClient;
@@ -11,44 +13,39 @@ export const subClient = () => {
   return cachedSubClient;
 };
 
-import { LRUCache } from "./lru-cache";
+const localRooms = new LRUCache<string, RoomState>(500);
 
-const rawLocalRooms = new LRUCache<string, any>(500);
-const localRoomExpiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
-
-const localRooms = {
-  get: (key: string) => {
-    const val = rawLocalRooms.get(key);
-    return val ? JSON.parse(JSON.stringify(val)) : null;
-  },
-  set: (key: string, value: any) => {
-    rawLocalRooms.set(key, JSON.parse(JSON.stringify(value)));
-  },
-};
+export function mutateLocalPlayback(
+  roomId: string,
+  command: PlaybackCommand,
+  actor: string,
+  now: number,
+) {
+  const room = localRooms.get(roomId);
+  const result = applyPlayback(room ?? null, command, actor, now);
+  if (room && result.status === "applied") localRooms.set(roomId, room);
+  return result;
+}
 
 export async function getRedisRoom(roomId: string): Promise<any | null> {
   const redisClient = getRedisClient();
-  if (!redisClient) {
-    const room = localRooms.get(roomId);
-    return room ? normalizeRoomState(room) : null;
-  }
+  if (!redisClient) return structuredClone(localRooms.get(roomId) ?? null);
   const data = await redisClient.get(`room_state:${roomId}`);
   return data ? normalizeRoomState(JSON.parse(data)) : null;
 }
 
 export async function setRedisRoom(roomId: string, state: any): Promise<void> {
   const redisClient = getRedisClient();
-  if (!redisClient) {
-    const expiryTimer = localRoomExpiryTimers.get(roomId);
-    if (expiryTimer) {
-      clearTimeout(expiryTimer);
-      localRoomExpiryTimers.delete(roomId);
-    }
-    localRooms.set(roomId, JSON.parse(JSON.stringify(state)));
-    return;
+  if (redisClient) {
+    await redisClient.set(
+      `room_state:${roomId}`,
+      JSON.stringify(state),
+      "EX",
+      86400,
+    );
+  } else {
+    localRooms.set(roomId, normalizeRoomState(structuredClone(state)));
   }
-  await redisClient.set(`room_state:${roomId}`, JSON.stringify(state));
-  await redisClient.expire(`room_state:${roomId}`, 86400);
 }
 
 export async function expireRedisRoom(
@@ -58,17 +55,9 @@ export async function expireRedisRoom(
   const redisClient = getRedisClient();
   if (redisClient) {
     await redisClient.expire(`room_state:${roomId}`, ttlSeconds);
-    return;
+  } else {
+    localRooms.expire(roomId, ttlSeconds * 1000);
   }
-
-  const existingTimer = localRoomExpiryTimers.get(roomId);
-  if (existingTimer) clearTimeout(existingTimer);
-  const timer = setTimeout(() => {
-    localRooms.set(roomId, null);
-    localRoomExpiryTimers.delete(roomId);
-  }, ttlSeconds * 1_000);
-  timer.unref?.();
-  localRoomExpiryTimers.set(roomId, timer);
 }
 
 export async function setRedisRoomCAS(
@@ -77,33 +66,32 @@ export async function setRedisRoomCAS(
   expectedVersion: number,
 ): Promise<boolean> {
   const redisClient = getRedisClient();
+  const generation = state.generation || "legacy";
   if (!redisClient) {
     const existing = localRooms.get(roomId);
     if (
-      (!existing && expectedVersion === 0) ||
-      (existing && existing.version === expectedVersion)
-    ) {
-      localRooms.set(roomId, JSON.parse(JSON.stringify(state)));
-      return true;
-    }
-    return false;
+      existing
+        ? existing.version !== expectedVersion ||
+          existing.generation !== generation
+        : expectedVersion !== 0
+    )
+      return false;
+    await setRedisRoom(roomId, state);
+    return true;
   }
 
   const script = `
     local val = redis.call("get", KEYS[1])
-    if not val then
-      if tonumber(ARGV[2]) ~= 0 then return 0 end
-      redis.call("set", KEYS[1], ARGV[1])
-      redis.call("expire", KEYS[1], 86400)
-      return 1
+    if val then
+      local decoded = cjson.decode(val)
+      local generation = decoded.generation
+      if type(generation) ~= "string" or generation == "" then generation = "legacy" end
+      if decoded.version ~= tonumber(ARGV[2]) or generation ~= ARGV[3] then return 0 end
+    elseif tonumber(ARGV[2]) ~= 0 then
+      return 0
     end
-    local decoded = cjson.decode(val)
-    if decoded.version == tonumber(ARGV[2]) then
-      redis.call("set", KEYS[1], ARGV[1])
-      redis.call("expire", KEYS[1], 86400)
-      return 1
-    end
-    return 0
+    redis.call("set", KEYS[1], ARGV[1], "EX", 86400)
+    return 1
   `;
   try {
     const result = await redisClient.eval(
@@ -112,6 +100,7 @@ export async function setRedisRoomCAS(
       `room_state:${roomId}`,
       JSON.stringify(state),
       expectedVersion,
+      generation,
     );
     return result === 1;
   } catch (e) {

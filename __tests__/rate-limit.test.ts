@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
+  createInMemoryRateLimiter,
   checkRateLimit,
   getAppRouteClientIp,
   getClientIp,
@@ -14,6 +15,23 @@ describe("rate-limit", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it("evicts an empty identifier when it is the oldest key at capacity", () => {
+    const limiter = createInMemoryRateLimiter({ maxKeys: 1, now: () => 0 });
+    expect(limiter.check("", 1, 100)).toBe(true);
+    expect(limiter.check("next", 1, 100)).toBe(true);
+    expect(limiter.check("", 1, 100)).toBe(true);
+  });
+
+  it("expires a newer short window before evicting an older active budget", () => {
+    let time = 0;
+    const limiter = createInMemoryRateLimiter({ maxKeys: 2, now: () => time });
+    expect(limiter.check("join", 1, 60)).toBe(true);
+    expect(limiter.check("command", 1, 10)).toBe(true);
+    time = 10;
+    expect(limiter.check("next", 1, 60)).toBe(true);
+    expect(limiter.check("join", 1, 60)).toBe(false);
   });
 
   it("should allow requests up to the default limit", () => {

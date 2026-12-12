@@ -18,7 +18,7 @@ export interface MediaSeed {
   aspectRatio?: number;
 }
 
-export interface MediaAddCommand {
+interface MediaAddCommand {
   type: "add_item" | "add_items";
   payload: Record<string, any>;
 }
@@ -69,14 +69,10 @@ export async function buildMediaAddCommand(
     };
   }
 
+  for (const url of urls) assertValidMediaUrl(url, canPlay);
+  const seed = urls.length === 1 ? options.seed : undefined;
   const items = await Promise.all(
-    urls.map((url) =>
-      buildMediaItem(url, {
-        seed: urls.length === 1 ? options.seed : undefined,
-        fetcher,
-        canPlay,
-      }),
-    ),
+    urls.map((url) => buildMediaItem(url, fetcher, seed)),
   );
 
   if (items.length === 1) {
@@ -100,9 +96,11 @@ export async function buildMediaAddCommand(
 
 async function fetchYouTubePlaylistItems(
   listId: string,
-  fetcher: BuildMediaAddCommandOptions["fetcher"],
+  fetcher: NonNullable<BuildMediaAddCommandOptions["fetcher"]>,
 ) {
-  const response = await fetcher!(`/api/youtube/playlist?listId=${listId}`);
+  const response = await fetcher(
+    "/api/youtube/playlist?listId=" + encodeURIComponent(listId),
+  );
   if (!response.ok) {
     throw new MediaComposeError("Could not load the YouTube playlist.");
   }
@@ -128,17 +126,13 @@ async function fetchYouTubePlaylistItems(
 
 async function buildMediaItem(
   url: string,
-  options: Required<
-    Pick<BuildMediaAddCommandOptions, "canPlay" | "fetcher">
-  > & { seed?: MediaSeed },
+  fetcher: NonNullable<BuildMediaAddCommandOptions["fetcher"]>,
+  seed?: MediaSeed,
 ) {
-  assertValidMediaUrl(url, options.canPlay);
-
-  const seed = options.seed;
   const metadata =
     seed?.title || seed?.thumbnail || seed?.author || seed?.aspectRatio
       ? {}
-      : await fetchMetadata(url, options.fetcher);
+      : await fetchMetadata(url, fetcher);
   const provider = seed?.provider || detectProvider(url);
 
   return compactMediaItem({
@@ -170,10 +164,10 @@ function assertValidMediaUrl(url: string, canPlay: (url: string) => boolean) {
 
 async function fetchMetadata(
   url: string,
-  fetcher: BuildMediaAddCommandOptions["fetcher"],
+  fetcher: NonNullable<BuildMediaAddCommandOptions["fetcher"]>,
 ) {
   try {
-    const response = await fetcher!(
+    const response = await fetcher(
       `/api/metadata?url=${encodeURIComponent(url)}`,
     );
     if (!response.ok) return {};

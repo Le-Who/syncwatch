@@ -1,97 +1,65 @@
 import { z } from "zod";
 
+const persistedText = z
+  .string()
+  .refine((value) => value.isWellFormed() && !value.includes("\0"));
+export const roomIdSchema = persistedText.min(1).max(128);
+export const nicknameSchema = persistedText.max(50);
+
+const mediaRun = {
+  roomGeneration: z.string().min(1).max(64),
+  mediaRun: z.number().int().nonnegative(),
+};
+const seconds = z
+  .number()
+  .min(-Number.MAX_SAFE_INTEGER)
+  .max(Number.MAX_SAFE_INTEGER);
+const position = seconds.nonnegative();
+const duration = position.max(2_147_483_647);
+const nonce = z.string().optional();
+const timeline = z.object({ ...mediaRun, position, nonce });
+const insertMode = z.enum(["next", "end"]).optional();
+const item = z
+  .object({
+    url: persistedText.refine((url) => url.trim().length > 0),
+    provider: persistedText.nullish(),
+    title: persistedText.nullish(),
+    duration: duration.nullish(),
+    startPosition: position.nullish(),
+    thumbnail: persistedText.nullish(),
+    author: persistedText.nullish(),
+    aspectRatio: position.nullish(),
+    isTemporary: z.boolean().nullish(),
+  })
+  .passthrough();
+
 export const commandSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("play"),
-    payload: z.object({
-      roomGeneration: z.string().min(1).max(64),
-      mediaRun: z.number().int().nonnegative(),
-      position: z.number().min(0),
-      forceSeek: z.boolean().optional(),
-      nonce: z.string().optional(),
-    }),
+    payload: timeline.extend({ forceSeek: z.boolean().optional() }),
   }),
-  z.object({
-    type: z.literal("pause"),
-    payload: z.object({
-      roomGeneration: z.string().min(1).max(64),
-      mediaRun: z.number().int().nonnegative(),
-      position: z.number().min(0),
-      nonce: z.string().optional(),
-    }),
-  }),
-  z.object({
-    type: z.literal("seek"),
-    payload: z.object({
-      roomGeneration: z.string().min(1).max(64),
-      mediaRun: z.number().int().nonnegative(),
-      position: z.number().min(0),
-      nonce: z.string().optional(),
-    }),
-  }),
+  z.object({ type: z.literal("pause"), payload: timeline }),
+  z.object({ type: z.literal("seek"), payload: timeline }),
+  z.object({ type: z.literal("sync_correction"), payload: timeline }),
   z.object({
     type: z.literal("buffering"),
-    payload: z.object({
-      position: z.number().min(0),
-      nonce: z.string().optional(),
-    }),
+    payload: z.object({ position, nonce }),
   }),
   z.object({
     type: z.literal("update_rate"),
     payload: z.object({
-      roomGeneration: z.string().min(1).max(64),
-      mediaRun: z.number().int().nonnegative(),
-      rate: z.number().min(0.25).max(4.0),
-      nonce: z.string().optional(),
+      ...mediaRun,
+      rate: z.number().min(0.25).max(4),
+      nonce,
     }),
   }),
-  z.object({
-    type: z.literal("sync_correction"),
-    payload: z.object({
-      roomGeneration: z.string().min(1).max(64),
-      mediaRun: z.number().int().nonnegative(),
-      position: z.number().min(0),
-      nonce: z.string().optional(),
-    }),
-  }),
-
   z.object({
     type: z.literal("add_item"),
-    payload: z
-      .object({
-        url: z.string(),
-        provider: z.string().optional().nullable(),
-        title: z.string().optional().nullable(),
-        duration: z.number().min(0).optional().nullable(),
-        startPosition: z.number().min(0).optional().nullable(),
-        thumbnail: z.string().optional().nullable(),
-        author: z.string().optional().nullable(),
-        aspectRatio: z.number().min(0).optional().nullable(),
-        isTemporary: z.boolean().optional().nullable(),
-        insertMode: z.enum(["next", "end"]).optional(),
-      })
-      .passthrough(),
+    payload: item.extend({ insertMode }),
   }),
   z.object({
     type: z.literal("add_items"),
-    payload: z.object({
-      items: z.array(
-        z
-          .object({
-            url: z.string(),
-            provider: z.string().optional().nullable(),
-            title: z.string().optional().nullable(),
-            duration: z.number().min(0).optional().nullable(),
-            startPosition: z.number().min(0).optional().nullable(),
-            thumbnail: z.string().optional().nullable(),
-            author: z.string().optional().nullable(),
-            aspectRatio: z.number().min(0).optional().nullable(),
-            isTemporary: z.boolean().optional().nullable(),
-          })
-          .passthrough(),
-      ),
-      insertMode: z.enum(["next", "end"]).optional(),
-    }),
+    payload: z.object({ items: z.array(item).min(1), insertMode }),
   }),
   z.object({
     type: z.literal("remove_item"),
@@ -110,8 +78,7 @@ export const commandSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("next"),
     payload: z.object({
-      roomGeneration: z.string().min(1).max(64),
-      mediaRun: z.number().int().nonnegative(),
+      ...mediaRun,
       currentMediaId: z.string().uuid().nullable().optional(),
     }),
   }),
@@ -142,7 +109,7 @@ export const commandSchema = z.discriminatedUnion("type", [
     type: z.literal("update_duration"),
     payload: z.object({
       mediaId: z.string().uuid(),
-      duration: z.number().min(0),
+      duration,
     }),
   }),
   z.object({
@@ -181,7 +148,7 @@ export const commandSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("rewind"),
     payload: z.object({
-      seconds: z.number().finite(),
+      seconds,
     }),
   }),
   z.object({
@@ -191,19 +158,19 @@ export const commandSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("send_chat"),
     payload: z.object({
-      message: z.string().min(1).max(500),
+      message: persistedText.min(1).max(500),
     }),
   }),
   z.object({
     type: z.literal("update_room_name"),
     payload: z.object({
-      name: z.string().min(1).max(100),
+      name: persistedText.min(1).max(100),
     }),
   }),
   z.object({
     type: z.literal("update_nickname"),
     payload: z.object({
-      nickname: z.string().min(1).max(50),
+      nickname: nicknameSchema.min(1),
     }),
   }),
   z.object({
@@ -227,8 +194,7 @@ export const commandSchema = z.discriminatedUnion("type", [
     type: z.literal("video_ended"),
     payload: z.object({
       currentMediaId: z.string().uuid().nullable(),
-      roomGeneration: z.string().min(1).max(64),
-      mediaRun: z.number().int().nonnegative(),
+      ...mediaRun,
     }),
   }),
 ]);

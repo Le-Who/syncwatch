@@ -220,6 +220,42 @@ describe("PlaybackHealthController", () => {
 });
 
 describe("PlaybackCoordinator", () => {
+  it.each([
+    [4, 9, "hard-seek"],
+    [0.25, 11, "hard-seek"],
+    [2, 9, "rate-nudge"],
+    [0.5, 11, "rate-nudge"],
+    [4, 11, "rate-nudge"],
+    [0.25, 9, "rate-nudge"],
+  ] as const)(
+    "corrects %sx playback at position %s toward the target",
+    (rate, currentPosition, kind) => {
+      const coordinator = new PlaybackCoordinator();
+      coordinator.beginMediaEpoch("media-a");
+      coordinator.acceptCanonical(canonical({ rate }));
+      const decision = coordinator.reconcile({
+        now: 10_000,
+        serverClockOffset: 0,
+        currentPosition,
+        duration: 120,
+        isReady: true,
+        health: "ready",
+        recoveryMode: "none",
+        previouslyAdjusting: false,
+      });
+      expect(decision).toMatchObject({
+        kind,
+        targetPosition: 10,
+        isAdjusting: kind === "rate-nudge",
+      });
+      if (kind === "hard-seek") expect(decision.playbackRate).toBe(rate);
+      else
+        expect(
+          (decision.playbackRate - rate) * (10 - currentPosition),
+        ).toBeGreaterThan(0);
+    },
+  );
+
   it("requires a freshly delivered reconnect frame and accepts equal sequence only once", () => {
     const coordinator = new PlaybackCoordinator();
     coordinator.beginMediaEpoch("media-a");

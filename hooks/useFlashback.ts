@@ -3,7 +3,7 @@ import { useState, useCallback, useRef } from "react";
 const FLASHBACK_THRESHOLD_SEC = 15;
 const MAX_FLASHBACKS = 5;
 
-export interface FlashbackPoint {
+interface FlashbackPoint {
   position: number;
   timestamp: number;
   mediaId: string;

@@ -41,5 +41,6 @@ skills/
 !/.agents/skills/
 /.agents/skills/*
 !/.agents/skills/delete-comment/
+!/.agents/skills/verify-room-delivery/
 .gemini/
 .kilocode/.env.example
